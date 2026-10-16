@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""Publish validated MCP bundles, append-only reports and action outcomes."""
+
+import argparse
+import fcntl
+import json
+import statistics
+import re
+from datetime import date, timedelta
+from pathlib import Path
+
+from monitor_core import build_snapshot, digest, keyword_diff, load_config, read_json, write_atomic, write_json
+from update_memory import update
+
+
+def assess_alerts(snapshot, history, config):
+    """Use comparable full sets and independent days, never an uncalibrated 100-word line."""
+    today = date.fromisoformat(snapshot["date"])
+    policy = config.get("alerts", {})
+    by_date = {}
+    for item in history:
+        if item.get("schema_version") != 2:
+            continue
+        elapsed = (today - date.fromisoformat(item["date"])).days
+        traffic = item.get("traffic", {})
+        if (item.get("schema_version") == 2 and 0 < elapsed <= policy.get("baseline_days", 28)
+                and traffic.get("complete") and traffic.get("window") == snapshot["traffic"]["window"]
+                and traffic.get("query_month") == snapshot["traffic"]["query_month"]
+                and item["product"]["parent_asin"] == snapshot["product"]["parent_asin"]):
+            by_date[item["date"]] = item
+    by_source = {}
+    for item in sorted(by_date.values(), key=lambda x: x["date"]):
+        by_source[item["traffic"]["fingerprint"]] = item
+    previous = sorted(by_source.values(), key=lambda x: x["date"])
+    result = {"calibration": "provisional_not_backtested", "baseline_days_observed": len(previous),
+              "keyword_alert": False, "should_notify": False, "status": "insufficient_baseline"}
+    if not snapshot["traffic"]["complete"]:
+        if snapshot.get("collection_mode") != "light":
+            return {**result, "status": "partial_data", "should_notify": True}
+        result["status"] = "sampled_daily"
+    if snapshot["traffic"]["complete"] and len(previous) >= policy.get("minimum_baseline_observations", 3):
+        median = statistics.median(x["traffic"]["total"] for x in previous)
+        ratio = snapshot["traffic"]["total"] / median - 1 if median else None
+        candidate = ratio is not None and ratio <= -policy.get("keyword_drop_ratio", .25)
+        last = previous[-1]
+        independent = snapshot["traffic"]["fingerprint"] != last["traffic"]["fingerprint"]
+        persistent = last.get("alerts", {}).get("candidate", False)
+        result.update(status="evaluated", baseline_median=median, relative_change=ratio,
+                      candidate=candidate, keyword_alert=bool(candidate and persistent and independent),
+                      should_notify=bool(candidate and persistent and independent))
+    daily_history = [x for x in history if x.get("schema_version") == 2 and x["date"] < snapshot["date"]
+                     and x["product"]["parent_asin"] == snapshot["product"]["parent_asin"]]
+    if daily_history:
+        latest = max(daily_history, key=lambda x: (x["date"], x["collected_at"]))
+        old_price = latest["product"].get("price_child")
+        price_change = abs(snapshot["product"]["price_child"] / old_price - 1) if old_price else 0
+        result["price_alert"] = price_change >= policy.get("price_change_ratio", .05)
+        result["should_notify"] |= result["price_alert"]
+    return result
+
+
+def append_once(path, marker, body):
+    path = Path(path)
+    text = path.read_text() if path.exists() else ""
+    if marker in text:
+        return False
+    write_atomic(path, text.rstrip() + f"\n\n{marker}\n{body.rstrip()}\n")
+    return True
+
+
+def record_actions(path, actions, run_date):
+    path = Path(path)
+    text = path.read_text() if path.exists() else ""
+    records = [json.loads(line) for line in text.splitlines() if line.strip()]
+    known = {r["event_id"] for r in records}
+    for action in actions:
+        for field in ("id", "status", "owner", "trigger", "action", "baseline", "metric", "acceptance", "review_on"):
+            if not action.get(field):
+                raise ValueError(f"Missing action.{field}")
+        if action["status"] not in {"proposed", "blocked", "in_progress", "completed", "rejected"}:
+            raise ValueError("Invalid action status")
+        date.fromisoformat(action["review_on"])
+        if action["status"] == "completed" and (not action.get("execution_evidence") or not action.get("outcome")):
+            raise ValueError("Completed actions need execution evidence and measured outcome")
+        event_id = digest(action)
+        if event_id not in known:
+            records.append({"schema_version": 2, "event_id": event_id, "recorded_at": run_date, **action})
+            known.add(event_id)
+    write_atomic(path, "".join(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n" for r in records))
+    latest = {}
+    for record in records:
+        latest[record["id"]] = record
+    return list(latest.values())
+
+
+def daily_report(snapshot, snapshot_path):
+    p, traffic = snapshot["product"], snapshot["traffic"]
+    findings = snapshot.get("findings", [])
+    baseline = snapshot["baseline"]
+    lines = [f"### {snapshot['date']} / {snapshot['run_id']}", "",
+             f"**结论：{snapshot['headline']}**", "",
+             f"对比基线：{baseline.get('date') or '首次建档'}；数据源：sellersprite-mcp；站点：{snapshot['marketplace']}。",
+             "本次是采集时点快照；关键词默认近 30 天，ABA 周排名日期另存；月销量估计属于父体。", "",
+             "| 指标 | 本次 | 口径 |", "| --- | --- | --- |",
+             f"| 子体价格 | ${p['price_child']:.2f} | {p['asin']} |",
+             f"| 父体月销量估计 | {p['monthly_units_parent_estimate']} | {p['parent_asin']}；非真实订单 |",
+             f"| 子体近 30 日销量源值 | {p['child_units_30d_source_value']} | amzUnit；保留平台估计/档位局限 |",
+             f"| BSR | detail {p['bsr_detail']} / lookup {p['bsr_lookup']} | 不合并不同工具观测 |",
+             f"| 关键词 | {traffic['retrieved_count']} / {traffic['total']} | 完整：{'是' if traffic['complete'] else '否'}；零与缺失分开 |",
+             f"| 评论采样 | {snapshot['reviews']['sample_size']} / {snapshot['reviews']['total']} | 最新 {snapshot['reviews']['latest_date']} |",
+             "", "#### 变化、证据和决策", ""]
+    for correction in snapshot.get("corrections", []):
+        lines.append(f"- 校验修正：{correction}")
+    for item in findings:
+        lines.append(f"- **{item['label']}**：{item['text']}（{item['kind']}；{item['evidence']}）")
+    changes = snapshot["keyword_changes"]
+    if changes["comparable"]:
+        lines.append(f"- 完整词表变化：新增 {changes['added']}；移出 {changes['removed']}。移出不代表真实曝光为零。")
+    else:
+        lines.append("- 完整词表首次建档或不可比，不能列出历史丢失词；不沿用 100 词整数线判断经营恢复。")
+    lines.extend(["", "#### 固定关键词", "", "| 词 | 自然排名 | 估计曝光份额 | 可见性 |",
+                  "| --- | --- | --- | --- |"])
+    for word in snapshot["watchlist"]:
+        share = "未知" if word["exposure_share"] is None else f"{word['exposure_share']:.2%}"
+        lines.append(f"| {word['keyword']} | {word['natural_rank'] or '未知'} | {share} | {word['status']} |")
+    lines.extend(["", "#### 对照组", "", "| ASIN | 角色 | 子体价格 | 父体月销估计 | 选择依据 |",
+                  "| --- | --- | --- | --- | --- |"])
+    for peer in snapshot["peers"]:
+        lines.append(f"| {peer['asin']} | {peer['role']} | ${peer['price_child']:.2f} | "
+                     f"{peer['monthly_units_parent_estimate']} | {peer['selection_reason']} |")
+    relative = snapshot['peer_trend'].get('relative_change_pp')
+    relative_label = "暂无可比基线" if relative is None else f"{relative} 个百分点"
+    lines.extend(["", f"相对变化：{relative_label}；"
+                  f"状态：{snapshot['peer_trend']['status']}。同父体不重复，邻近场景不混算，不作因果归因。", "",
+                  "#### 行动清单", "", "| 动作 / 状态 | 负责人 | 指标与验收 | 复盘日 |",
+                  "| --- | --- | --- | --- |"])
+    for action in snapshot["actions"]:
+        lines.append(f"| {action['action']} / {action['status']} | {action['owner']} | "
+                     f"{action['metric']}；{action['acceptance']} | {action['review_on']} |")
+    lines.extend(["", "#### 证据边界", "",
+                  "- 流量成本、真实转化率、供应链效率、资金实力均为未知；四维雷达不填默认中间分。",
+                  f"- 本次新评论事件 {len(snapshot['reviews']['new_since_baseline'])} 条；旧评论复读不增加证据。",
+                  f"- 告警：{snapshot['alerts']['status']}；可比基线 {snapshot['alerts']['baseline_days_observed']} 天；"
+                  f"重要变化通知标志：{'是' if snapshot['alerts']['should_notify'] else '否'}。阈值是待回测规则，不是已验证预测。",
+                  f"- 数据质量：{'；'.join(snapshot['quality']['warnings']) or '通过'}。",
+                  f"- 独立快照：`{snapshot_path}`。"])
+    return "\n".join(lines)
+
+
+def periodic_report(workspace, config, snapshot, cadence):
+    today = date.fromisoformat(snapshot["date"])
+    start = today - timedelta(days=6 if cadence == "weekly" else 29)
+    files = sorted((workspace / config["outputs"]["snapshot_dir"]).glob("*.daily.json"))
+    eligible = []
+    for path in files:
+        item = read_json(path)
+        if item.get("schema_version") == 2 and start.isoformat() <= item["date"] <= today.isoformat():
+            eligible.append(item)
+    dates = {x["date"] for x in eligible}
+    state = read_json(workspace / config["memory"]["hypotheses_doc"])
+    relative = snapshot["peer_trend"].get("relative_change_pp")
+    relative_label = "暂无可比基线" if relative is None else f"{relative} 个百分点"
+    lines = [f"### {start} 至 {today} / {cadence}", "",
+             f"v2 有效观测覆盖 {len(dates)} / {(today - start).days + 1} 个自然日。缺失日期不补造。",
+             "", "#### 主线变化", "", snapshot["headline"],
+             f"关键词完整采集：{snapshot['traffic']['retrieved_count']} / {snapshot['traffic']['total']}；"
+             f"相对直接对照变化：{relative_label}。",
+             "", "#### 假设复盘", "", "| 假设 | 状态 | 支持日 / 反证日 |",
+             "| --- | --- | --- | --- |"]
+    for h in state["hypotheses"]:
+        lines.append(f"| {h['id']} | {h['status']} | {h.get('independent_support_dates', 0)} / {h.get('independent_counter_dates', 0)} |")
+    lines.extend(["", "#### 盈利模型雷达", "", "流量成本、转化率、供应链和资金：均缺直接证据，score=null。",
+                  "", "#### 策略与结果", "", "最多复盘三个在途动作；提案不等于执行，不凭竞品估计宣称我方收益。"])
+    for action in snapshot["actions"][:3]:
+        lines.append(f"- {action['id']} / {action['status']}：{action['action']}；验收：{action['acceptance']}；"
+                     f"结果：{action.get('outcome') or '未验证'}。")
+    if cadence == "monthly":
+        lines.extend(["", "#### 监控效用", "",
+                      "预警命中率、提前量、误报率、节省时间及利润增量均需已登记预测和已测结果；没有记录时为未知。"])
+    return "\n".join(lines)
+
+
+def run(args):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", args.run_id):
+        raise ValueError("run_id must be a safe lowercase filename component")
+    date.fromisoformat(args.date)
+    workspace = Path(args.workspace).resolve()
+    config = load_config(workspace, args.task_id)
+    bundle = read_json(args.input)
+    assessment = read_json(args.assessment)
+    baseline = read_json(args.baseline) if args.baseline else None
+    snapshot = build_snapshot(bundle, config, args.run_id, args.date, baseline)
+    snapshot.update(headline=assessment["headline"], findings=assessment.get("findings", []),
+                    corrections=assessment.get("corrections", []))
+    if len(assessment.get("actions", [])) > 3:
+        raise ValueError("At most three proposed actions per run")
+    directory = workspace / config["outputs"]["snapshot_dir"]
+    directory.mkdir(parents=True, exist_ok=True)
+    history = [read_json(p) for p in sorted(directory.glob("*.daily.json"))]
+    complete_history = [x for x in history if x.get("schema_version") == 2 and x["date"] < args.date
+                        and x.get("traffic", {}).get("complete") and
+                        x["product"]["parent_asin"] == snapshot["product"]["parent_asin"]]
+    if complete_history:
+        last_complete = sorted(complete_history, key=lambda x: (x["date"], x["collected_at"]))[-1]
+        snapshot["keyword_changes"] = keyword_diff(snapshot["traffic"], last_complete["traffic"])
+        snapshot["keyword_baseline_date"] = last_complete["date"]
+    snapshot["alerts"] = assess_alerts(snapshot, history, config)
+    path = directory / f"{args.run_id}.daily.json"
+    manifest_path = directory / f"{args.run_id}.manifest.json"
+    input_hash = digest({"bundle": bundle, "assessment": assessment, "config": config,
+                         "baseline": baseline, "date": args.date})
+    with (directory / ".publish.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if manifest_path.exists():
+            manifest = read_json(manifest_path)
+            if manifest["input_hash"] != input_hash:
+                raise ValueError("run_id already exists with different input")
+            return {"status": "already_published", **manifest}
+        if path.exists() and read_json(path).get("input_hash") != input_hash:
+            raise ValueError("Refusing to overwrite an existing snapshot")
+        actions = record_actions(workspace / config["memory"]["action_ledger"],
+                                 assessment.get("actions", []), args.date)
+        snapshot["actions"] = actions
+        snapshot["input_hash"] = input_hash
+        snapshot["raw_path"] = str(Path(args.input).resolve().relative_to(workspace))
+        snapshot["memory_result"] = update(workspace, args.task_id, assessment.get("events", []),
+                                           args.date, args.migrate_legacy)
+        write_json(path, snapshot)
+        report_body = daily_report(snapshot, path.relative_to(workspace))
+        append_once(workspace / config["outputs"]["daily_doc"], f"<!-- run:{args.run_id} -->", report_body)
+        standalone = workspace / "docs" / f"{args.task_id}-{args.run_id}-report.md"
+        write_atomic(standalone, report_body + "\n")
+        periodic = []
+        today = date.fromisoformat(args.date)
+        if "weekly" in config.get("cadences", []) and today.weekday() == config.get("reporting", {}).get("weekly_weekday", 0):
+            appended = append_once(workspace / config["outputs"]["weekly_doc"], f"<!-- weekly:{args.date} -->",
+                                   periodic_report(workspace, config, snapshot, "weekly"))
+            if appended:
+                start = (today - timedelta(days=6)).isoformat()
+                observed = {x["date"] for x in history if x.get("schema_version") == 2 and start <= x["date"] <= args.date}
+                observed.add(args.date)
+                weekly = {**snapshot, "cadence": "weekly", "headline": assessment.get("weekly_headline") or
+                          f"本周期 v2 观测覆盖 {len(observed)}/7 天；以下为期末快照与待验证动作",
+                          "week_window": {"start": start, "end": args.date, "label": f"{start}_to_{args.date}"},
+                          "observed_dates": sorted(observed)}
+                write_json(directory / f"{args.date}.weekly.json", weekly)
+            periodic.append("weekly")
+        if today.day == config.get("reporting", {}).get("monthly_day", 1):
+            append_once(workspace / config["outputs"]["monthly_doc"], f"<!-- monthly:{args.date[:7]} -->",
+                        periodic_report(workspace, config, snapshot, "monthly"))
+            periodic.append("monthly")
+        manifest = {"run_id": args.run_id, "input_hash": input_hash, "snapshot": str(path),
+                    "daily_doc": str(workspace / config["outputs"]["daily_doc"]),
+                    "standalone_report": str(standalone),
+                    "keyword_complete": snapshot["traffic"]["complete"],
+                    "keyword_count": snapshot["traffic"]["retrieved_count"], "peers": len(snapshot["peers"]),
+                    "new_reviews": len(snapshot["reviews"]["new_since_baseline"]),
+                    "memory": snapshot["memory_result"], "periodic": periodic}
+        write_json(manifest_path, manifest)
+        return {"status": "published", **manifest}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for key in ("workspace", "task-id", "input", "assessment", "run-id", "date"):
+        parser.add_argument("--" + key, required=True)
+    parser.add_argument("--baseline")
+    parser.add_argument("--migrate-legacy", action="store_true")
+    print(json.dumps(run(parser.parse_args()), ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()

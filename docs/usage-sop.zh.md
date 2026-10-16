@@ -489,11 +489,11 @@ notes: "Monitor US ASIN B0BG63CR3K with daily and weekly outputs; use only selle
 | --- | --- |
 | `new` | 第一次出现 |
 | `watching` | 出现多次，但还没达到确认阈值 |
-| `confirmed` | 证据累计达到阈值，成为稳定判断 |
+| `confirmed` | 独立源观测满足有效期、日期数及跨度，且无冲突，仅确认可观察声明 |
 | `reversed` | 新证据推翻旧判断 |
 | `archived` | 历史上重要，但当前不再影响策略 |
 
-默认确认阈值是 3 次，也就是同类信号至少出现 3 次才建议从 `watching` 升为 `confirmed`。
+v2 默认门槛是 45 天内至少 3 个独立源观测日、跨度至少 7 天且无反证；仅确认 observable 判断，不自动确认因果或盈利。重复抓取与周报复述不计数。完整规则见 `references/evidence-workflow.md` 和 `references/memory-playbook.md`。
 
 ### 11.3 什么信号应该进记忆
 
@@ -510,45 +510,11 @@ notes: "Monitor US ASIN B0BG63CR3K with daily and weekly outputs; use only selle
 python3 amazon-competitor-monitor/scripts/update_memory.py \
   --workspace "$(pwd)" \
   --task-id asin-b0bg63cr3k-us \
-  --date 2026-04-21 \
-  --cadence daily \
-  --signal-key traffic-concentration-bird-cage \
-  --dimension traffic \
-  --summary "`bird cage` 流量集中度继续上升，当前占比约 53.2%。" \
-  --evidence "SellerSprite traffic_keyword 当前快照显示 `bird cage` 流量占比高于上次快照。" \
-  --confidence high \
-  --direction support
+  --date YYYY-MM-DD \
+  --events events.json
 ```
 
-如果新证据推翻旧判断：
-
-```bash
-python3 amazon-competitor-monitor/scripts/update_memory.py \
-  --workspace "$(pwd)" \
-  --task-id asin-b0bg63cr3k-us \
-  --cadence weekly \
-  --signal-key traffic-concentration-bird-cage \
-  --dimension traffic \
-  --summary "`bird cage` 流量占比连续下降，不再是绝对主入口。" \
-  --evidence "连续三次快照显示该词占比低于 30%。" \
-  --confidence medium \
-  --direction contradict
-```
-
-如果信号不再影响当前策略：
-
-```bash
-python3 amazon-competitor-monitor/scripts/update_memory.py \
-  --workspace "$(pwd)" \
-  --task-id asin-b0bg63cr3k-us \
-  --cadence weekly \
-  --signal-key old-promotion-event \
-  --dimension price \
-  --summary "旧促销事件已不再影响当前价格判断。" \
-  --evidence "后续 4 周未重复出现。" \
-  --confidence medium \
-  --direction archive
-```
+events.json 保存带源时间、payload、实体 scope、reference 和判据的事件数组；正反证用 direction 标记，不能改旧声明借用次数。首次升级加 `--migrate-legacy`，保留旧档并重新复核；归档需追加复盘说明。
 
 ---
 
@@ -579,7 +545,7 @@ Amazon profit model = traffic efficiency x conversion efficiency x supply-chain 
 | --- | --- |
 | 1 | 明显弱势 |
 | 2 | 偏弱 |
-| 3 | 中性或证据不足 |
+| 3 | 有可比证据的中性表现；证据不足为 null，不评分 |
 | 4 | 明显优势 |
 | 5 | 强壁垒 |
 

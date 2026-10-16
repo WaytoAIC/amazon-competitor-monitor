@@ -1,0 +1,70 @@
+# v2 证据与决策工作流
+
+## 运行边界
+
+Python 3 + PyYAML。`run_monitor.py` 目前仅处理 `sellersprite-mcp` 的 `asin` 任务；其他监控类型仍按各自工具映射执行，复用证据纪律和 `update_memory.py`。不伪称支持其他数据结构。
+
+保留原始响应、历史报告和旧快照。升级不重写旧日报，不把补写报告当历史实测。当天已有日报时，升级试跑使用独立 `run_id`（例如 `YYYY-MM-DD-v2-trial`），同一 ID 重跑为 no-op，输入变化必须换 ID。
+
+## 采集与身份
+
+1. 读配置、current-state、近期 signal-ledger、行动账本、最近报告和有效快照。
+2. 只调用配置内 MCP。工具不可用时记录运行失败/缺失，不冒充新业务观察。
+3. 获取 `asin_detail`、`competitor_lookup`、`review`、`traffic_keyword`；对照组使用同一 `competitor_lookup`。
+4. `competitor_lookup` 的 `variation:N` 可能返回全部兄弟变体，`Y` 也可能选代表子体。必须按 `item.asin == target` 精确匹配；未找到则同源分页补取，禁止用首条替代。父体变化重建可比基线。
+5. 关键词日常 `collection_mode:light` 可取 Top20 + 固定词查询；首次、每周与异常深查使用 `full`。分页参数和排序保持一致，验证各页 total 相同、页号连续、关键词唯一、retrieved_count == total。失败最多重试 2 次，可缩到 size20；改变 size 后整套分页重启。取不到全量标 partial，不推断丢失词。
+6. `returnFields` 可能令 `OK` 响应缺少 `items/total`；这不是采集成功。重试去掉字段过滤，并保留失败响应。
+
+## 字段契约
+
+| 字段 | 实际含义 | 禁止推论 |
+| --- | --- | --- |
+| competitor_lookup.units | 父体月销量估计 | 子体实际销量、精确当日订单 |
+| amzUnit / amzUnitDate | 子体近 30 日销量源值及日期，可能为平台估计/档位 | 精确真实订单 |
+| price | 所返回子体报价 | 整个父体统一成交价 |
+| traffic_keyword 默认 month 省略 | 近 30 天搜索曝光收录词 | 昨日流量 |
+| trafficPercentage | 估计曝光份额 | 点击率、转化率、订单份额 |
+| searchesRankTimeFrom/To | ABA 周搜索频率排名窗口 | 整份流量数据的周期 |
+| rankPosition.updatedTime | 该自然排名的观测时间 | 本次采集时间 |
+| review | 父体评论采样，保留 skus | 统一归到目标子体、总体缺陷率 |
+
+评论日历日期按源平台日期时区解析（本适配器 `collection.source_calendar_timezone: Asia/Shanghai`），同时保存原始 epoch 和 UTC 时刻；不能直接截 UTC 日期造成少一天。若平台更改日期编码，先核对再调整配置。
+
+依据：[查竞品](https://open.sellersprite.com/api/1)、[关键词反查](https://open.sellersprite.com/api/14)。字段改变时重新核对官方说明。
+
+## 原始输入包
+
+JSON 顶层含 `schema_version:2, source, marketplace, asin, collection_mode, calls`。
+每个 call 原样保存 `{tool,args,retrieved_at,result}`，result 为 MCP 响应。
+必需 call 名称：`detail`、`lookup_exact`、`reviews`；关键词各页 `traffic_page1` 等；已设对照需 `peer_lookup`。失败尝试另命名保留，不混入有效分页。
+所有文件保存在任务 snapshots，不进入技能仓库。源数据更新时间缺失要写 null，不以抓取时间代替。
+
+`assessment.json` 包含 `headline`、`findings`（label/text/kind/evidence，可加 card_text）、`events` 数组和 `actions` 数组。事实/推断/提案分别标明，不由模板硬编码竞争策略。事件格式见 memory-playbook。
+
+```bash
+python3 scripts/run_monitor.py --workspace <workspace> --task-id <task-id> \
+  --input <raw.json> --assessment <assessment.json> --baseline <previous.daily.json> \
+  --run-id <unique-run-id> --date YYYY-MM-DD
+```
+
+旧任务首次升级额外加 `--migrate-legacy`。发布后用 `generate_report_card.py --snapshot <new.daily.json> --cadence daily --date YYYY-MM-DD --screenshot` 生成成对 HTML+PNG；同日试跑显式指定输出名称，避免覆盖早前卡片。
+
+## 对照和预警
+
+固定 3-5 个候选竞品，保留筛选时的类目、父体、价位、配送、结构和尺寸证据。直接对照与邻近场景分组；同父体不能重复计算，换组必须重建基线。少于三个合格直接对照时明确样本限制，不用不匹配产品凑数。首次只建档，不判断份额转移。
+
+不采用无依据的“100 个词恢复线”。关键词告警先建立 28 天窗口内至少 3 个不同日期、不同源数据指纹的完整观测基线，适配每周全量的采集频率；重复抓取不扩充样本。跌幅 25% 为初始待回测阈值，且需连续两次独立更新；本规则描述异常，不证明提前预测。积累期间正常报告变化但不触发统计确认。价格 5% 也是可配置待校准阈值。
+
+## 报告和行动
+
+- 每日：快照、变化、数据质量、当前动作；无重要变化时简短摘要，不反复升级假设。
+- 每周一：7 天覆盖、同组对照、完整关键词进出、假设反证、最多 3 个动作和验收。
+- 每月首日：30 天覆盖、预测及结果配对、误报/提前量、实际执行与收益。没有预测登记或结果时为未知，不用日报条数替代价值。
+- 周报/月报的观测日期与生成日期分开，错过的周期可补报告但不得补造观测；正常试跑不伪造一份完整周度结论。
+
+动作必含 `id/status/owner/trigger/action/baseline/metric/acceptance/review_on`；`completed` 必须有 `execution_evidence` 和 `outcome`。成本、订单、广告数据缺失时，先登记依赖，不自动执行任何经营写操作。
+
+## 验证
+
+`python3 -B -m unittest discover -s scripts -p test_monitor.py -v`。
+检查目标 ASIN 精确匹配、分页完整性、零/未知、父子体口径、事件去重、正负证据方向、过期/冲突降级、旧记录保留、重跑不追加、行动完成要有结果。展示卡须检查桌面/手机溢出及商品图加载，PNG 不截断。

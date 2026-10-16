@@ -6,6 +6,7 @@ import html
 import json
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 
@@ -199,8 +200,10 @@ def daily_html(snapshot, args, out_name):
 
 
 def score_row(label, data, color_class=""):
-    score = data.get("score", 3)
+    score = data.get("score")
     confidence = data.get("confidence", "low")
+    if score is None:
+        return f'<div class="radar-row"><b>{e(label)}</b><span>未知 / 不评分</span><span></span><span>{e(confidence)}</span></div>'
     return f"""
           <div class="radar-row">
             <div class="radar-label">{e(label)}</div>
@@ -290,6 +293,51 @@ CARD_CSS = r"""
 """
 
 
+def evidence_html(snapshot, args, out_name):
+    p, traffic = snapshot["product"], snapshot["traffic"]
+    cadence_label = "周度复盘" if snapshot.get("cadence") == "weekly" else "证据日报"
+    metrics = "".join([
+        metric_card("子体价格", f"${p['price_child']:.2f}", p["asin"]),
+        metric_card("父体月销量估计", p["monthly_units_parent_estimate"], "非子体真实订单"),
+        metric_card("关键词采集", f"{traffic['retrieved_count']} / {traffic['total']}", "完整" if traffic["complete"] else "局部采样"),
+        metric_card("新评论事件", len(snapshot["reviews"]["new_since_baseline"]), "按日期、内容和变体去重"),
+    ])
+    words = "".join(f"<tr><td>{e(w['keyword'])}</td><td>{e(w['natural_rank'])}</td><td>{pct(w['exposure_share'])}</td></tr>"
+                    for w in snapshot["watchlist"][:6])
+    peers = "".join(f"<tr><td>{e(r['brand'])}<small>{e(r['asin'])}</small></td><td>${r['price_child']:.2f}</td>"
+                    f"<td>{r['monthly_units_parent_estimate']}</td><td>{'直接' if r['role']=='direct' else '邻近场景'}</td></tr>"
+                    for r in snapshot["peers"])
+    findings = "".join(f"<li><b>{e(x['label'])}</b> {e(x['card_text'] if 'card_text' in x else x['text'])}</li>"
+                       for x in snapshot.get("findings", [])[:3])
+    actions = "".join(f"<li>{e(x.get('card_text', x['action']))} <small>{e(x['status'])} · {e(x['review_on'])}</small></li>"
+                      for x in snapshot["actions"][:2])
+    css = """body{background:#f4f6f7;padding:20px}.card{min-height:0}.header{grid-template-columns:1fr 140px;padding:20px 30px 16px}
+    h1{font-size:26px;line-height:1.35}.product-photo{width:100px;height:100px;object-fit:contain;justify-self:end}
+    .content{display:block;padding:18px 30px}.metrics{grid-template-columns:repeat(4,minmax(0,1fr));gap:20px}
+    .metric{border:0;border-radius:0;background:none;padding:0 0 12px;min-height:72px;border-bottom:2px solid #d9e1e5}
+    .metric-value{font-size:27px}.evidence-grid{display:grid;grid-template-columns:1fr 1fr;gap:20px 30px;margin-top:16px}
+    .evidence-grid h2{font-size:16px;margin:0 0 8px}table{width:100%;border-collapse:collapse;font-size:13px}
+    td,th{text-align:left;padding:6px 0;border-bottom:1px solid #e3e7e8}small{display:block;color:#65717a;font-size:11px}
+    ul{padding-left:18px;margin:0;font-size:13px;line-height:1.6}li{margin-bottom:6px;overflow-wrap:anywhere}
+    .notice{margin:14px 0 0;padding-top:10px;border-top:1px solid #d9e1e5;color:#65717a;font-size:12px}
+    .footer{padding:12px 30px}.eyebrow{font-size:12px}.metric-note{overflow-wrap:anywhere}
+    @media(max-width:700px){body{padding:10px}.header{padding:18px;grid-template-columns:1fr 80px;gap:12px}
+    .product-photo{width:80px;height:80px}h1{font-size:23px}.content{padding:16px 18px}.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
+    .evidence-grid{grid-template-columns:1fr}td,th{overflow-wrap:anywhere}.footer{padding:12px 18px}}
+    """
+    return f'''<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>{e(snapshot['asin'])} {cadence_label}</title><style>{CARD_CSS}{css}</style></head><body>
+    <main class="card"><header class="header"><div><div class="eyebrow">{e(snapshot['asin'])} · {e(snapshot['marketplace'])} · {e(snapshot['date'])} · {cadence_label} v2</div>
+    <h1>{e(snapshot.get('card_headline', snapshot['headline']))}</h1><p class="sub">{e(p['brand'])} · {e(p['sku'])}</p></div>
+    <img class="product-photo" src="{e(args.image_url or p['image_url'])}" alt="{e(snapshot['asin'])}"></header>
+    <div class="content"><div class="metrics">{metrics}</div><div class="evidence-grid">
+    <section><h2>固定词组 · 自然位与曝光份额</h2><table><thead><tr><th>关键词</th><th>自然位</th><th>曝光份额</th></tr></thead><tbody>{words}</tbody></table></section>
+    <section><h2>对照组 · {'首次建档' if snapshot['peer_trend']['status']=='baseline_only' else '同组对比'}</h2><table><thead><tr><th>品牌 / ASIN</th><th>子体价格</th><th>父体月销估计</th><th>角色</th></tr></thead><tbody>{peers}</tbody></table></section>
+    <section><h2>本次判断</h2><ul>{findings}</ul></section><section><h2>下一步验证</h2><ul>{actions}</ul></section></div>
+    <p class="notice">真实转化率、获客成本、供应链和资金：未知，不评分。对照比较不等于市场份额或因果证明。</p></div>
+    <footer class="footer"><span>sellersprite-mcp · 关键词近 30 天 · 曝光不等于订单</span><span>独立证据去重 · 原始响应已保留</span></footer></main></body></html>'''
+
+
 def write_png(html_path, png_path, width, height):
     chrome = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chromium-browser")
     mac_chrome = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
@@ -307,7 +355,10 @@ def write_png(html_path, png_path, width, height):
         f"--screenshot={png_path}",
         Path(html_path).resolve().as_uri(),
     ]
-    subprocess.run(cmd, check=True)
+    with tempfile.TemporaryDirectory(prefix="monitor-card-") as profile:
+        cmd.insert(1, f"--user-data-dir={profile}")
+        cmd.insert(1, "--virtual-time-budget=5000")
+        subprocess.run(cmd, check=True, timeout=45, capture_output=True)
 
 
 def parse_args():
@@ -337,11 +388,11 @@ def main():
     if args.cadence == "daily":
         date = args.date or snapshot.get("collected_at", "")[:10] or "latest"
         default_name = f"{args.task_id}-{date}-daily-card"
-        html_text = daily_html(snapshot, args, f"{default_name}.html")
+        html_text = (evidence_html if snapshot.get("schema_version") == 2 else daily_html)(snapshot, args, f"{default_name}.html")
     else:
         week_label = normalize_week_label(snapshot)
         default_name = f"{args.task_id}-{week_label}-weekly-card"
-        html_text = weekly_html(snapshot, args, f"{default_name}.html")
+        html_text = (evidence_html if snapshot.get("schema_version") == 2 else weekly_html)(snapshot, args, f"{default_name}.html")
 
     html_out = Path(args.html_out) if args.html_out else output_dir / f"{default_name}.html"
     png_out = Path(args.png_out) if args.png_out else output_dir / f"{default_name}.png"

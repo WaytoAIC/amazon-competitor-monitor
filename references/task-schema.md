@@ -118,7 +118,7 @@ memory:
 | `enabled` | 默认开启；只有显式 `false` 才跳过 memory |
 | `recent_daily_reports` | 日报分析时读取的最近日报数量 |
 | `recent_weekly_reports` | 周报分析时读取的最近周报数量 |
-| `signal_confirmation_threshold` | 同类信号累计达到该次数后可从 `watching` 升级为 `confirmed` |
+| `signal_confirmation_threshold` | v2 至少该数目的独立源观测日；还须满足跨度、有效期且无冲突；不自动确认因果 |
 | `hypothesis_review_cadence` | 默认每周复盘假设 |
 | `rolling_memory_doc` | 人工可读长期记忆 |
 | `signal_ledger` | JSONL 信号流水 |
@@ -167,6 +167,36 @@ notes: "Track hero ASIN movement, promotions, and new launches."
 ```
 
 ## Field Handling Rules
+
+v2 可增加以下字段（原有路径不变）：
+
+```yaml
+methodology_version: 2
+comparison:
+  peers: [] # asin, parent_asin, role: direct/adjacent, reason；固定组，不能同父体
+collection:
+  daily_mode: light
+  weekly_mode: full
+  keyword_page_size: 20
+  keyword_watchlist: []
+memory:
+  current_state_doc: memory/<task-id>/current-state.md
+  action_ledger: memory/<task-id>/action-ledger.jsonl
+  evidence_max_age_days: 45
+  min_independent_span_days: 7
+reporting:
+  weekly_weekday: 0 # Monday
+  monthly_day: 1
+alerts:
+  baseline_days: 28
+  minimum_baseline_observations: 7
+  keyword_drop_ratio: 0.25
+  price_change_ratio: 0.05
+outputs:
+  monthly_doc: docs/<task-id>-monthly.md
+```
+
+完整工作流和原始响应包契约见 `evidence-workflow.md`。light 的局部采样不可用于完整词集合进出判断；日常价格对比与最近完整关键词基线分开。
 
 - 一个 YAML 文件只放一个任务，不要做任务数组。
 - `daily_doc` 和 `weekly_doc` 建议始终保留，即使当前只启用其中一个 cadence。

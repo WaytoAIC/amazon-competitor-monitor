@@ -1,193 +1,194 @@
 #!/usr/bin/env python3
-"""Append monitoring signals and maintain simple task hypotheses."""
+"""Maintain versioned hypotheses from unique, dated evidence with replay-safe views."""
 
 import argparse
+import copy
+import fcntl
 import json
-import re
-import sys
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
-VALID_CADENCES = {"daily", "weekly"}
-VALID_CONFIDENCE = {"high", "medium", "low"}
-VALID_DIRECTIONS = {"support", "contradict", "archive"}
-VALID_STATUSES = {"new", "watching", "confirmed", "reversed", "archived"}
-DEFAULT_THRESHOLD = 3
+from monitor_core import digest, load_config, read_json, write_atomic, write_json
 
 
-def slugify(value):
-    normalized = re.sub(r"[^a-z0-9]+", "-", value.strip().lower())
-    normalized = re.sub(r"-{2,}", "-", normalized).strip("-")
-    if not normalized:
-        raise ValueError("signal key must contain at least one letter or digit")
-    return normalized
+def validate_event(event):
+    required = ("signal_key", "version", "statement", "direction", "summary", "dimension",
+                "evidence", "source", "criterion", "claim_kind")
+    if any(not event.get(key) for key in required):
+        raise ValueError("Evidence requires a versioned claim, criterion and source")
+    if event["direction"] not in {"support", "contradict"}:
+        raise ValueError("Evidence direction must be support or contradict")
+    source = event["source"]
+    for key in ("mcp", "tool", "entity", "scope", "observed_at", "payload", "reference"):
+        if key not in source or source[key] in (None, ""):
+            raise ValueError(f"Missing source.{key}")
+    if source["mcp"] not in {"sellersprite-mcp", "sorftime_mcp"}:
+        raise ValueError("Unsupported evidence source")
+    date.fromisoformat(source["observed_at"][:10])
+    if event["claim_kind"] not in {"observable", "causal", "financial"}:
+        raise ValueError("Unknown claim kind")
+    if source.get("type") == "review":
+        polarity, expected = source.get("polarity"), event.get("claim_polarity")
+        if polarity not in {"positive", "negative", "mixed"} or expected not in {"positive", "negative"}:
+            raise ValueError("Review evidence requires explicit theme polarity")
+        if polarity == "mixed" or ((polarity == expected) != (event["direction"] == "support")):
+            raise ValueError("Review polarity conflicts with evidence direction")
+    # Retrieval date and daily/weekly cadence must not create independent evidence.
+    source_id = digest({k: source.get(k) for k in
+                        ("mcp", "tool", "entity", "scope", "observed_at", "payload")})
+    return digest([event["signal_key"], event["version"], source_id]), source_id
 
 
-def read_threshold(workspace, task_id):
-    task_path = workspace / "tasks" / f"{task_id}.yaml"
-    if not task_path.exists():
-        return DEFAULT_THRESHOLD
-    text = task_path.read_text()
-    match = re.search(r"signal_confirmation_threshold:\s*(\d+)", text)
-    if not match:
-        return DEFAULT_THRESHOLD
-    return max(1, int(match.group(1)))
+def evaluate(item, as_of, threshold=3, horizon=45, min_span=7):
+    start = as_of - timedelta(days=horizon)
+    events = [e for e in item.get("events_v2", [])
+              if start <= date.fromisoformat(e["source"]["observed_at"][:10]) <= as_of]
+    support = [e for e in events if e["direction"] == "support"]
+    counter = [e for e in events if e["direction"] == "contradict"]
+
+    def sufficient(rows):
+        days = sorted({e["source"]["observed_at"][:10] for e in rows})
+        return (len(days) >= threshold and
+                (date.fromisoformat(days[-1]) - date.fromisoformat(days[0])).days >= min_span)
+
+    item.update(evidence_count=len(support), contradiction_count=len(counter),
+                independent_support_dates=len({e["source"]["observed_at"][:10] for e in support}),
+                independent_counter_dates=len({e["source"]["observed_at"][:10] for e in counter}),
+                last_reviewed=as_of.isoformat(), next_review=(as_of + timedelta(days=7)).isoformat(),
+                confidence="low")
+    if item.get("status") == "archived":
+        return
+    if not events:
+        item["status"] = "watching" if item.get("legacy") or item.get("events_v2") else "new"
+        item["assessment"] = "needs_revalidation"
+    elif support and counter:
+        item["status"], item["assessment"] = "watching", "conflicting_evidence"
+    elif sufficient(counter):
+        item["status"], item["assessment"] = "reversed", "counterevidence_threshold_met"
+        item["confidence"] = "medium"
+    elif sufficient(support) and item.get("claim_kind") == "observable":
+        item["status"], item["assessment"] = "confirmed", "observable_only_not_causal"
+        item["confidence"] = "medium"
+    else:
+        item["status"] = "new" if len(events) == 1 and not item.get("legacy") else "watching"
+        item["assessment"] = "insufficient_independent_evidence"
 
 
-def load_hypotheses(path, task_id, threshold):
-    if not path.exists() or not path.read_text().strip():
-        return {
-            "task_id": task_id,
-            "updated_at": "",
-            "review_cadence": "weekly",
-            "signal_confirmation_threshold": threshold,
-            "hypotheses": [],
-        }
-    try:
-        data = json.loads(path.read_text())
-    except json.JSONDecodeError as exc:
-        raise ValueError(
-            f"{path} must use the JSON-compatible YAML format generated by this skill: {exc}"
-        ) from exc
-    data.setdefault("task_id", task_id)
-    data.setdefault("review_cadence", "weekly")
-    data.setdefault("signal_confirmation_threshold", threshold)
-    data.setdefault("hypotheses", [])
-    return data
+def migrate(data, run_date):
+    if data.get("schema_version") == 2:
+        return False
+    for item in data.get("hypotheses", []):
+        item["legacy"] = {key: copy.deepcopy(item.get(key)) for key in
+                          ("status", "confidence", "evidence_count", "contradiction_count", "last_reviewed")}
+        item.update(version=1, claim_kind="causal", events_v2=[],
+                    criterion="历史证据缺少事件 ID，需重新审查；旧记录保留，不计入新阈值。",
+                    audit_note="旧 confirmed 不代表新机制确认；拆分父子体、评论变体及曝光/转化后重新立项。")
+        if item.get("status") != "archived":
+            item["status"] = "watching"
+        evaluate(item, date.fromisoformat(run_date))
+    data.update(schema_version=2, migrated_at=run_date)
+    return True
 
 
-def save_hypotheses(path, data):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
-
-
-def find_hypothesis(data, hypothesis_id):
-    for item in data["hypotheses"]:
-        if item.get("id") == hypothesis_id:
-            return item
-    return None
-
-
-def next_status(item, direction, threshold):
-    if direction == "archive":
-        return "archived"
-    if direction == "contradict":
-        return "reversed"
-    evidence_count = int(item.get("evidence_count", 0))
-    if evidence_count <= 1:
-        return "new"
-    if evidence_count >= threshold:
-        return "confirmed"
-    return "watching"
-
-
-def append_ledger(path, record):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a") as fh:
-        fh.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
-
-
-def append_rolling_memory(path, record):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if not path.exists():
-        path.write_text("# 长期记忆\n\n## 事件日志\n\n")
-    line = (
-        f"- {record['date']} [{record['status']}] {record['signal_key']}: "
-        f"{record['summary']} 置信度：{record['confidence']}。证据：{record['evidence']}\n"
-    )
-    with path.open("a") as fh:
-        fh.write(line)
-
-
-def update_memory(args):
-    workspace = Path(args.workspace).resolve()
-    task_id = slugify(args.task_id)
-    signal_key = slugify(args.signal_key)
-    memory_dir = workspace / "memory" / task_id
-    threshold = args.threshold or read_threshold(workspace, task_id)
-    run_date = args.date or date.today().isoformat()
-
-    ledger_path = memory_dir / "signal-ledger.jsonl"
-    hypotheses_path = memory_dir / "hypotheses.yaml"
-    rolling_path = memory_dir / "rolling-memory.md"
-
-    data = load_hypotheses(hypotheses_path, task_id, threshold)
-    item = find_hypothesis(data, signal_key)
+def merge_event(data, event, event_id, source_id):
+    item = next((x for x in data["hypotheses"] if x["id"] == event["signal_key"]), None)
     if item is None:
-        item = {
-            "id": signal_key,
-            "statement": args.statement or args.summary,
-            "status": "new",
-            "evidence_count": 0,
-            "contradiction_count": 0,
-            "confidence": args.confidence,
-            "last_reviewed": "",
-            "next_review": data.get("review_cadence", "weekly"),
-            "evidence": [],
-        }
+        item = {"id": event["signal_key"], "version": event["version"], "statement": event["statement"],
+                "claim_kind": event["claim_kind"], "criterion": event["criterion"], "status": "new", "events_v2": []}
         data["hypotheses"].append(item)
-
-    if args.direction == "support":
-        item["evidence_count"] = int(item.get("evidence_count", 0)) + 1
-    elif args.direction == "contradict":
-        item["contradiction_count"] = int(item.get("contradiction_count", 0)) + 1
-
-    item["status"] = next_status(item, args.direction, threshold)
-    item["confidence"] = args.confidence
-    item["last_reviewed"] = run_date
-    item.setdefault("evidence", []).append(
-        {
-            "date": run_date,
-            "direction": args.direction,
-            "summary": args.summary,
-            "evidence": args.evidence,
-        }
-    )
-
-    data["updated_at"] = run_date
-    data["signal_confirmation_threshold"] = threshold
-
-    record = {
-        "date": run_date,
-        "cadence": args.cadence,
-        "signal_key": signal_key,
-        "dimension": args.dimension,
-        "status": item["status"],
-        "summary": args.summary,
-        "evidence": args.evidence,
-        "confidence": args.confidence,
-        "direction": args.direction,
-        "evidence_count": item["evidence_count"],
-        "contradiction_count": item["contradiction_count"],
-    }
-
-    append_ledger(ledger_path, record)
-    save_hypotheses(hypotheses_path, data)
-    append_rolling_memory(rolling_path, record)
-
-    print(json.dumps(record, ensure_ascii=False, sort_keys=True))
+    if any(item.get(k) != event[k] for k in ("version", "statement", "criterion", "claim_kind")):
+        raise ValueError("Claim meaning changed: create a new signal_key/version")
+    existing = next((x for x in item["events_v2"] if x["event_id"] == event_id), None)
+    if existing:
+        if existing["direction"] != event["direction"]:
+            raise ValueError("Same source cannot be counted in opposite directions")
+        return False
+    item["events_v2"].append({**event, "event_id": event_id, "source_id": source_id})
+    return True
 
 
-def parse_args():
-    parser = argparse.ArgumentParser(description="Append a monitoring signal to task memory.")
+def update(workspace, task_id, events, run_date, migrate_legacy=False):
+    workspace = Path(workspace)
+    config = load_config(workspace, task_id)
+    mem = config["memory"]
+    state_path = workspace / mem["hypotheses_doc"]
+    ledger_path = workspace / mem["signal_ledger"]
+    rolling_path = workspace / mem["rolling_memory_doc"]
+    current_path = workspace / mem.get("current_state_doc", f"memory/{task_id}/current-state.md")
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    with state_path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        data = read_json(state_path) if state_path.exists() else {"schema_version": 2, "task_id": task_id, "hypotheses": []}
+        if data.get("schema_version") != 2:
+            if not migrate_legacy:
+                raise ValueError("Legacy memory requires explicit --migrate-legacy")
+            backup = state_path.with_name(f"hypotheses.pre-v2-{run_date}.json")
+            if not backup.exists():
+                write_json(backup, data)
+            migrate(data, run_date)
+        ledger_text = ledger_path.read_text() if ledger_path.exists() else ""
+        ledger = [json.loads(line) for line in ledger_text.splitlines() if line.strip()]
+        known = {}
+        # Replay repairs interruption after ledger commit but before view writes.
+        for record in ledger:
+            if record.get("schema_version") == 2:
+                known[record["event_id"]] = record
+                merge_event(data, record["event"], record["event_id"], record["source_id"])
+        added = []
+        for event in events:
+            event_id, source_id = validate_event(event)
+            if event["source"]["mcp"] != config["mcp"]:
+                raise ValueError("Evidence source differs from task")
+            if date.fromisoformat(event["source"]["observed_at"][:10]) > date.fromisoformat(run_date):
+                raise ValueError("Future source evidence")
+            merge_event(data, event, event_id, source_id)
+            if event_id not in known:
+                record = {"schema_version": 2, "event_id": event_id, "source_id": source_id,
+                          "date": run_date, "signal_key": event["signal_key"], "event": event}
+                added.append(record)
+                known[event_id] = record
+        for item in data["hypotheses"]:
+            evaluate(item, date.fromisoformat(run_date), mem.get("signal_confirmation_threshold", 3),
+                     mem.get("evidence_max_age_days", 45), mem.get("min_independent_span_days", 7))
+        data["updated_at"] = run_date
+        if added:
+            write_atomic(ledger_path, ledger_text.rstrip() + ("\n" if ledger_text.strip() else "") +
+                         "".join(json.dumps(x, ensure_ascii=False, sort_keys=True) + "\n" for x in added))
+        write_json(state_path, data)
+        lines = [f"# {task_id} 当前判断", "", f"复核日期：{run_date}。历史计数保留，但不参与 v2 确认。", "",
+                 "| 假设 | 状态 | 独立支持日 / 反证日 | 证据边界 |", "| --- | --- | --- | --- |"]
+        for item in data["hypotheses"]:
+            lines.append(f"| {item['id']} | {item['status']} | {item.get('independent_support_dates', 0)} / "
+                         f"{item.get('independent_counter_dates', 0)} | {item.get('assessment', 'unknown')} |")
+        write_atomic(current_path, "\n".join(lines) + "\n")
+        rolling = rolling_path.read_text() if rolling_path.exists() else "# 长期记忆\n"
+        marker = "<!-- memory-v2-migration -->"
+        if marker not in rolling:
+            rolling += (f"\n{marker}\n## {run_date} 证据机制升级\n\n"
+                        "历史记录保留供审计，旧 confirmed 和累计次数不再视作有效确认。"
+                        "当前结论以 current-state.md 与 v2 事件为准。父体月销不等于子体销量；"
+                        "ABA 周排名日期不等于流量查询窗口；未知盈利维度不评分。\n")
+        for record in known.values():
+            marker = f"<!-- event:{record['event_id']} -->"
+            if marker not in rolling:
+                event = record["event"]
+                rolling += f"\n{marker}\n- {record['date']} {event['signal_key']}: {event['summary']}。{event['evidence']}\n"
+        write_atomic(rolling_path, rolling)
+        return {"added": len(added), "duplicates": len(events) - len(added),
+                "hypotheses": len(data["hypotheses"]), "state_path": str(current_path)}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workspace", required=True)
     parser.add_argument("--task-id", required=True)
-    parser.add_argument("--date")
-    parser.add_argument("--cadence", default="daily", choices=sorted(VALID_CADENCES))
-    parser.add_argument("--signal-key", required=True)
-    parser.add_argument("--dimension", required=True)
-    parser.add_argument("--summary", required=True)
-    parser.add_argument("--evidence", required=True)
-    parser.add_argument("--statement")
-    parser.add_argument("--confidence", default="medium", choices=sorted(VALID_CONFIDENCE))
-    parser.add_argument("--direction", default="support", choices=sorted(VALID_DIRECTIONS))
-    parser.add_argument("--threshold", type=int)
-    return parser.parse_args()
+    parser.add_argument("--date", default=date.today().isoformat())
+    parser.add_argument("--events", help="JSON array of sourced, versioned evidence events")
+    parser.add_argument("--migrate-legacy", action="store_true")
+    args = parser.parse_args()
+    print(json.dumps(update(args.workspace, args.task_id, read_json(args.events) if args.events else [],
+                            args.date, args.migrate_legacy), ensure_ascii=False))
 
 
 if __name__ == "__main__":
-    try:
-        update_memory(parse_args())
-    except ValueError as exc:
-        print(f"[ERROR] {exc}", file=sys.stderr)
-        sys.exit(1)
+    main()

@@ -88,7 +88,7 @@ Amazon profit model = traffic efficiency x conversion efficiency x supply-chain 
 | --- | --- |
 | 1 | 明显弱势 |
 | 2 | 偏弱 |
-| 3 | 中性或证据不足 |
+| 3 | 有充分可比证据的中性表现，不代表未知 |
 | 4 | 明显优势 |
 | 5 | 强壁垒 |
 
@@ -100,6 +100,8 @@ Amazon profit model = traffic efficiency x conversion efficiency x supply-chain 
 - 置信度
 
 不要只给分数。
+
+无成本、真实转化、库存或资金数据时，对应效率维度必须 `score: null, status: unknown`；可以描述可见排名、口碑和产品结构，但不得用它们代替盈利证据。策略地图只列待验证建议，不自动执行或声称收益。
 
 ## 竞品画像类型
 

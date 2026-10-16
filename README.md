@@ -169,12 +169,13 @@ python3 scripts/init_monitor_workspace.py \
 python3 scripts/update_memory.py \
   --workspace "$(pwd)" \
   --task-id brand-anker-us \
-  --signal-key price-drop-hero-asin \
-  --dimension price \
-  --summary "Hero ASIN price dropped below its recent floor" \
-  --evidence "Observed in daily monitor versus previous snapshot" \
-  --confidence medium
+  --date YYYY-MM-DD \
+  --events events.json
 ```
+
+Python 3 与 PyYAML 必需。事件必须有稳定源指纹、源观测时间、实体口径及版本化假设；重复抓取不计数。首次迁移旧任务加 `--migrate-legacy`，保留原始记录并重新审查历史确认。参见 [证据工作流](references/evidence-workflow.md) 与 [记忆契约](references/memory-playbook.md)。
+
+Requires Python 3 and PyYAML. Evidence needs a stable source fingerprint, observation date, entity scope and versioned claim; repeated retrievals do not count again. Use `--migrate-legacy` once to preserve old records and re-audit previous confirmations.
 
 ### 生成展示卡示例
 

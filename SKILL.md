@@ -13,6 +13,8 @@ description: Build and operate long-running Amazon competitor monitoring workflo
 
 按需读取同目录资源：
 
+- `references/evidence-workflow.md`
+  - 执行、升级或试跑监控必读：v2 数据契约、原始响应、幂等发布、对照和行动验证
 - `references/task-schema.md`
   - 创建或修改任务配置时必读
 - `references/tool-mapping.md`
@@ -34,7 +36,9 @@ description: Build and operate long-running Amazon competitor monitoring workflo
 - `scripts/init_monitor_workspace.py`
   - 初始化监控工作区或创建单个监控任务时优先使用
 - `scripts/update_memory.py`
-  - 将已确认的监控信号写入 `signal-ledger.jsonl` 并更新 `hypotheses.yaml`
+  - 按源事件去重、证据有效期和独立观测日期维护假设；旧参数不再接受无来源计数
+- `scripts/run_monitor.py`
+  - 校验 SellerSprite 单 ASIN 原始响应包并发布快照、日报、到期周/月复盘和行动账本
 - `scripts/generate_report_card.py`
   - 将已生成的日报/周报快照渲染为同款展示卡，输出 HTML + PNG
 
@@ -60,6 +64,10 @@ description: Build and operate long-running Amazon competitor monitoring workflo
   - 市场站点
 - 如果数据源只能提供月度或阶段性指标，不要伪装成“昨日精确变化”；应明确写成“相较上次抓取快照的变化”或“本月口径”。
 - 供应链效率和资金实力只能用代理指标推断，除非用户明确提供内部成本、库存、采购周期等私有数据。
+- 父体月销量估计、子体近 30 日销量源值、子体价格分别记录；按返回 ASIN 精确匹配，不能直接取列表首条。
+- 未返回、未知、零必须分开。关键词收录量不是访问量，曝光份额不是订单份额；ABA 周排名时间不是流量查询窗口。
+- 缺少成本、转化、库存证据的盈利维度用 `score: null / unknown`，不能默认 3 分。
+- 重复抓取、日报引用到周报不增加独立证据。历史声明变义必须新建版本，不借用旧次数。
 
 ## 任务工作流
 
@@ -99,6 +107,7 @@ description: Build and operate long-running Amazon competitor monitoring workflo
 
 如果 `memory.enabled` 不是 `false`，抓数前必须读取：
 
+- `memory.current_state_doc`（存在时优先读，避免旧结论覆盖复核后的结论）
 - `memory/{task_id}/rolling-memory.md`
 - `memory/{task_id}/hypotheses.yaml`
 - `memory/{task_id}/signal-ledger.jsonl` 的最近记录
@@ -109,6 +118,8 @@ description: Build and operate long-running Amazon competitor monitoring workflo
 不要每次全文读取所有历史日报和周报。更早历史应通过 `rolling-memory.md` 和 `signal-ledger.jsonl` 进入分析。
 
 ### 3. 只按该任务允许的 MCP 抓数
+
+v2 SellerSprite 单 ASIN 任务按 `references/evidence-workflow.md` 执行：日常轻采样，首次/每周/异常时全量分页；保存原始响应，执行身份、字段和分页校验。固定对照组只是该 ASIN 的比较基线，不改变主监控对象；同父体不作为独立竞品。
 
 默认使用 `sellersprite-mcp`。
 
@@ -175,6 +186,14 @@ description: Build and operate long-running Amazon competitor monitoring workflo
 - 将稳定结论、重要拐点和已确认模式写入 `rolling-memory.md`
 - 将待验证判断写入或更新 `hypotheses.yaml`
 - 旧结论被推翻时标记为 `reversed`，不要直接删除
+
+确认须满足独立源事件、独立观测日、最短跨度和有效期；冲突回到 `watching`，不得一次反证立即翻转。因果和盈利假设不因公开代理重复出现自动确认。首次升级用 `--migrate-legacy` 保留原始假设备份、历史证据和计数，并将旧结论标为待复核。
+
+### 6.1 行动与效用
+
+- 每周最多提出 1-3 个待验证动作，记录负责人、触发条件、基线、指标、验收、复盘日期。
+- 缺我方 ASIN、成本、订单或授权时标记 `blocked/proposed`；监控授权不包含改广告、价格或 Listing。
+- 日报留档；重要变化标志用于摘要分级，不自行宣称关闭了应用通知。每月检查覆盖、预警命中/误报/提前量及动作收益；没有实测结果写未知。
 
 信号生命周期只允许：
 

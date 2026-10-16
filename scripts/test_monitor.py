@@ -1,0 +1,253 @@
+import copy
+import json
+import tempfile
+import unittest
+from datetime import date
+from pathlib import Path
+from unittest.mock import patch
+from types import SimpleNamespace
+
+from monitor_core import exact_item, keyword_diff, normalize_keywords, review_record
+from update_memory import evaluate, merge_event, migrate, update, validate_event
+from run_monitor import append_once, assess_alerts, record_actions, run
+from generate_report_card import score_row
+
+
+def event(day="2026-10-01", direction="support"):
+    return {"signal_key": "test-visible", "version": 2, "statement": "可见自然排名在前十",
+            "direction": direction, "summary": "排名观察", "dimension": "keyword", "evidence": "源排名",
+            "criterion": "rank <= 10", "claim_kind": "observable",
+            "source": {"mcp": "sellersprite-mcp", "tool": "traffic_keyword", "entity": "TESTASIN01",
+                       "scope": "child_keyword_rank", "observed_at": day,
+                       "payload": {"rank": 2}, "reference": "synthetic-test.json"}}
+
+
+def page(number, total, items, size=2):
+    return {"args": {"request": {"asin": "TESTASIN01", "marketplace": "US", "page": number, "size": size}},
+            "result": {"content": [{"type": "text", "text": json.dumps({"code": "OK", "data": {
+                "total": total, "items": items}})}]}}
+
+
+def config():
+    return {"task_id": "test", "enabled": True, "mcp": "sellersprite-mcp", "monitor_type": "asin",
+            "memory": {"hypotheses_doc": "memory/test/hypotheses.yaml",
+                       "signal_ledger": "memory/test/signal-ledger.jsonl",
+                       "rolling_memory_doc": "memory/test/rolling-memory.md"}}
+
+
+class EvidenceTests(unittest.TestCase):
+    def test_weekly_alert_baseline_and_persistence(self):
+        def observation(day, total, fingerprint, candidate=False):
+            return {"schema_version": 2, "date": day, "collected_at": day,
+                    "product": {"parent_asin": "P", "price_child": 10},
+                    "traffic": {"complete": True, "window": "rolling_30_days", "query_month": None,
+                                "total": total, "fingerprint": fingerprint},
+                    "alerts": {"candidate": candidate}}
+        history = [observation(day, 100, day) for day in ("2026-10-01", "2026-10-08", "2026-10-15")]
+        current = observation("2026-10-22", 70, "low-1")
+        first = assess_alerts(current, history, {})
+        self.assertEqual(first["status"], "evaluated")
+        self.assertTrue(first["candidate"])
+        self.assertFalse(first["keyword_alert"])
+        current["alerts"] = first
+        history.append(current)
+        second = assess_alerts(observation("2026-10-29", 68, "low-2"), history, {})
+        self.assertTrue(second["keyword_alert"])
+        repeated = assess_alerts(observation("2026-10-29", 70, "low-1"), history, {})
+        self.assertFalse(repeated["keyword_alert"])
+        duplicates = [observation(day, 100, "same-source") for day in ("2026-10-01", "2026-10-08", "2026-10-15")]
+        result = assess_alerts(current, duplicates, {})
+        self.assertEqual(result["baseline_days_observed"], 1)
+        self.assertEqual(result["status"], "insufficient_baseline")
+
+    def test_legacy_snapshot_missing_date_not_used_as_v2_baseline(self):
+        snapshot = {"date": "2026-10-16", "traffic": {"complete": True},
+                    "product": {"parent_asin": "P"}}
+        result = assess_alerts(snapshot, [{"collected_at": "2026-04-20"}], {})
+        self.assertEqual(result["status"], "insufficient_baseline")
+
+    def test_exact_asin_not_first_result(self):
+        self.assertEqual(exact_item([{"asin": "WRONG"}, {"asin": "RIGHT", "price": 16}], "RIGHT")["price"], 16)
+        with self.assertRaises(ValueError):
+            exact_item([{"asin": "WRONG"}], "RIGHT")
+
+    def test_full_pagination_preserves_zero_and_null(self):
+        result = normalize_keywords([page(1, 3, [{"keyword": "a", "trafficPercentage": 0}, {"keyword": "b"}]),
+                                     page(2, 3, [{"keyword": "c", "trafficPercentage": .9}])], "TESTASIN01", "US")
+        self.assertTrue(result["complete"])
+        by_key = {x["key"]: x for x in result["items"]}
+        self.assertEqual(by_key["a"]["exposure_share"], 0)
+        self.assertIsNone(by_key["b"]["exposure_share"])
+        self.assertEqual(result["window"], "rolling_30_days")
+
+    def test_missing_pages_and_duplicate_rows_not_complete(self):
+        result = normalize_keywords([page(1, 4, [{"keyword": "a"}, {"keyword": "b"}]),
+                                     page(3, 4, [{"keyword": "a"}, {"keyword": "c"}])], "TESTASIN01", "US")
+        self.assertFalse(result["complete"])
+        self.assertGreaterEqual(len(result["errors"]), 3)
+
+    def test_ok_with_missing_shape_rejected(self):
+        value = page(1, 0, [])
+        value["result"]["content"][0]["text"] = '{"code":"OK","data":{"keyword":null}}'
+        with self.assertRaises(ValueError):
+            normalize_keywords([value], "TESTASIN01", "US")
+
+    def test_partial_baseline_cannot_infer_lost_words(self):
+        result = keyword_diff({"complete": True}, {"complete": False})
+        self.assertIsNone(result["removed"])
+
+    def test_review_identity_ignores_likes(self):
+        row = {"author": "synthetic", "date": 1791849600000, "title": "x", "content": "y", "skus": ["a"]}
+        self.assertEqual(review_record(row, "P")["event_id"], review_record({**row, "likes": 2}, "P")["event_id"])
+        self.assertNotEqual(review_record(row, "P")["event_id"], review_record(row, "OTHER")["event_id"])
+
+    def test_review_calendar_does_not_shift_back_a_day(self):
+        row = {"date": 1789747200000, "title": "synthetic", "content": "test"}
+        result = review_record(row, "P")
+        self.assertEqual(result["date"], "2026-09-19")
+        self.assertTrue(result["source_timestamp_utc"].startswith("2026-09-18T16:00"))
+
+    def test_daily_weekly_same_source_has_one_event(self):
+        value = event()
+        first, source = validate_event(value)
+        later = {**value, "cadence": "weekly", "date": "2026-10-08", "summary": "周度复述"}
+        self.assertEqual(first, validate_event(later)[0])
+        state = {"hypotheses": []}
+        self.assertTrue(merge_event(state, value, first, source))
+        self.assertFalse(merge_event(state, later, first, source))
+
+    def test_positive_review_cannot_support_negative_claim(self):
+        value = event()
+        value["claim_polarity"] = "negative"
+        value["source"].update(type="review", polarity="positive")
+        with self.assertRaises(ValueError):
+            validate_event(value)
+        value["direction"] = "contradict"
+        validate_event(value)
+
+    def test_three_fetches_same_day_cannot_confirm(self):
+        item = {"claim_kind": "observable", "events_v2": [event()] * 3}
+        evaluate(item, date(2026, 10, 10))
+        self.assertNotEqual(item["status"], "confirmed")
+
+    def test_three_distinct_days_and_span_can_confirm_observation(self):
+        item = {"claim_kind": "observable", "events_v2": [event(x) for x in ("2026-10-01", "2026-10-04", "2026-10-09")]}
+        evaluate(item, date(2026, 10, 10))
+        self.assertEqual(item["status"], "confirmed")
+        item["claim_kind"] = "financial"
+        evaluate(item, date(2026, 10, 10))
+        self.assertEqual(item["status"], "watching")
+
+    def test_conflict_does_not_toggle_to_reversed_or_confirmed(self):
+        item = {"claim_kind": "observable", "events_v2": [event(x) for x in ("2026-10-01", "2026-10-04", "2026-10-09")]}
+        item["events_v2"].append(event("2026-10-10", "contradict"))
+        evaluate(item, date(2026, 10, 10))
+        self.assertEqual(item["status"], "watching")
+        item["events_v2"].append(event("2026-10-11"))
+        evaluate(item, date(2026, 10, 11))
+        self.assertEqual(item["status"], "watching")
+
+    def test_evidence_expires(self):
+        item = {"status": "confirmed", "claim_kind": "observable", "events_v2": [event()]}
+        evaluate(item, date(2026, 12, 1))
+        self.assertEqual(item["status"], "watching")
+        self.assertEqual(item["evidence_count"], 0)
+
+    def test_legacy_audit_keeps_evidence_and_counts(self):
+        state = {"hypotheses": [{"id": "old", "status": "confirmed", "evidence_count": 74, "evidence": ["old"]}]}
+        migrate(state, "2026-10-16")
+        item = state["hypotheses"][0]
+        self.assertEqual(item["legacy"]["evidence_count"], 74)
+        self.assertEqual(item["evidence"], ["old"])
+        self.assertEqual(item["evidence_count"], 0)
+        self.assertEqual(item["status"], "watching")
+
+    def test_statement_change_requires_new_version(self):
+        value = event()
+        key, source = validate_event(value)
+        state = {"hypotheses": []}
+        merge_event(state, value, key, source)
+        with self.assertRaises(ValueError):
+            merge_event(state, {**value, "statement": "different"}, key, source)
+
+    def test_unknown_radar_has_no_default_score(self):
+        output = score_row("capital", {})
+        self.assertNotIn("3/5", output)
+        self.assertNotIn("width:", output)
+
+    def test_publish_marker_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "report.md"
+            self.assertTrue(append_once(path, "<!-- r:1 -->", "data"))
+            self.assertFalse(append_once(path, "<!-- r:1 -->", "data"))
+            self.assertEqual(path.read_text().count("<!-- r:1 -->"), 1)
+
+    def test_action_completion_requires_result(self):
+        action = dict(id="a", status="completed", owner="owner", trigger="trigger", action="action",
+                      baseline="baseline", metric="metric", acceptance="acceptance", review_on="2026-10-23")
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError):
+                record_actions(Path(tmp) / "actions.jsonl", [action], "2026-10-16")
+            action.update(execution_evidence="synthetic-test-receipt", outcome={"measured": 12})
+            records = record_actions(Path(tmp) / "actions.jsonl", [action], "2026-10-16")
+            self.assertEqual(records[0]["status"], "completed")
+
+    def test_memory_replay_after_interrupted_view_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tasks").mkdir()
+            (root / "tasks/test.yaml").write_text(json.dumps(config()))
+            with patch("update_memory.write_json", side_effect=OSError("interrupted")):
+                with self.assertRaises(OSError):
+                    update(root, "test", [event()], "2026-10-16")
+            result = update(root, "test", [event()], "2026-10-16")
+            self.assertEqual(result["added"], 0)
+            state = json.loads((root / "memory/test/hypotheses.yaml").read_text())
+            self.assertEqual(len(state["hypotheses"][0]["events_v2"]), 1)
+            self.assertEqual(len((root / "memory/test/signal-ledger.jsonl").read_text().splitlines()), 1)
+
+    def test_full_pipeline_and_monthly_publication_are_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tasks").mkdir()
+            cfg = config()
+            cfg.update(marketplace="US", targets={"asin": "TESTASIN01"}, cadences=["daily", "weekly"],
+                       outputs={"snapshot_dir": "snapshots/test", "daily_doc": "docs/daily.md",
+                                "weekly_doc": "docs/weekly.md", "monthly_doc": "docs/monthly.md"})
+            cfg["memory"]["action_ledger"] = "memory/test/actions.jsonl"
+            (root / "tasks/test.yaml").write_text(json.dumps(cfg))
+            def call(tool, data):
+                return {"tool": "mcp__sellersprite_mcp__" + tool, "args": {},
+                        "retrieved_at": "2026-11-01T01:00:00Z", "result": {"content": [{
+                            "type": "text", "text": json.dumps({"code": "OK", "data": data})}]}}
+            traffic = page(1, 1, [{"keyword": "test", "trafficPercentage": 1}])
+            traffic.update(tool="mcp__sellersprite_mcp__traffic_keyword", retrieved_at="2026-11-01T01:00:00Z")
+            bundle = {"source": "sellersprite-mcp", "asin": "TESTASIN01", "marketplace": "US", "calls": {
+                "detail": call("asin_detail", {"asin": "TESTASIN01", "parent": "P", "marketplace": "US", "price": 10}),
+                "lookup_exact": call("competitor_lookup", {"items": [{"asin": "WRONG", "price": 99},
+                    {"asin": "TESTASIN01", "parent": "P", "price": 10, "units": 50}]}),
+                "reviews": call("review", {"items": [], "total": 0}), "traffic_page1": traffic}}
+            (root / "raw.json").write_text(json.dumps(bundle))
+            (root / "assessment.json").write_text(json.dumps({"headline": "test", "actions": [], "events": []}))
+            args = SimpleNamespace(workspace=tmp, task_id="test", input=str(root / "raw.json"),
+                                   assessment=str(root / "assessment.json"), baseline=None,
+                                   run_id="2026-11-01-test", date="2026-11-01", migrate_legacy=False)
+            first = run(args)
+            self.assertEqual(first["status"], "published")
+            self.assertEqual(first["periodic"], ["monthly"])
+            report = (root / "docs/daily.md").read_bytes()
+            self.assertEqual(run(args)["status"], "already_published")
+            self.assertEqual((root / "docs/daily.md").read_bytes(), report)
+            data = json.loads(Path(first["snapshot"]).read_text())
+            self.assertEqual(data["product"]["price_child"], 10)
+            self.assertEqual(data["product"]["monthly_units_parent_estimate"], 50)
+            args.date = "2026-11-02"
+            args.run_id = "2026-11-02-test"
+            args.baseline = first["snapshot"]
+            monday = run(args)
+            self.assertEqual(monday["periodic"], ["weekly"])
+            self.assertEqual((root / "docs/weekly.md").read_text().count("<!-- weekly:"), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

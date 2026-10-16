@@ -1,125 +1,67 @@
-# 长期记忆规则
+# 证据记忆 v2
 
-## 目标
+## 文件与读取
 
-长期监控的价值来自历史上下文，而不是单次抓数。每个任务必须把历史日报、周报、结构化快照、关键判断和待验证假设沉淀到 `memory/{task_id}/`。
+- `current-state.md`：自动生成的短版当前判断，运行时优先读。
+- `rolling-memory.md`：历史事件与升级说明保留，不让旧结论覆盖当前复核。
+- `signal-ledger.jsonl`：追加独立源事件，作为重放来源。
+- `hypotheses.yaml`：JSON 兼容 YAML；版本化声明、有效证据、反证和状态。
+- `action-ledger.jsonl`：动作提案、依赖、执行证据和结果，不能只登记建议不复盘。
 
-`rolling-memory.md` 面向人阅读，必须用中文写稳定模式、关键拐点、当前判断和待验证问题。`signal-ledger.jsonl` 和 `hypotheses.yaml` 是机器可读文件，字段名和状态枚举可以保留英文，但 `summary`、`evidence`、`statement` 应尽量使用中文。
+再读最近日报/周报和快照；无需反复全文读取半年报告。数据源故障记在运行质量中，不充当竞品业务信号。
 
-## 记忆文件
-
-| 文件 | 用途 |
-| --- | --- |
-| `rolling-memory.md` | 人工可读的长期记忆摘要，记录稳定模式、关键拐点和长期结论 |
-| `signal-ledger.jsonl` | 机器可读的信号流水，每行一个 JSON 对象 |
-| `hypotheses.yaml` | 待验证假设、状态、证据计数和复盘记录 |
-
-## 读取顺序
-
-每次运行先读取：
-
-1. `tasks/{task_id}.yaml`
-2. `memory/{task_id}/rolling-memory.md`
-3. `memory/{task_id}/hypotheses.yaml`
-4. `memory/{task_id}/signal-ledger.jsonl` 的最近记录
-5. 最近 `memory.recent_daily_reports` 篇日报
-6. 最近 `memory.recent_weekly_reports` 篇周报
-7. 最近结构化快照
-
-不要每次全文读取所有历史报告。更早历史只通过 `rolling-memory.md` 和 `signal-ledger.jsonl` 进入分析。
-
-## 信号流水格式
-
-`signal-ledger.jsonl` 每行使用下面字段：
+## 独立事件
 
 ```json
-{"date":"2026-04-20","cadence":"daily","signal_key":"price-drop-hero-asin","dimension":"price","status":"new","summary":"Hero ASIN 价格跌破历史低位","evidence":"当前价格低于上次快照","confidence":"medium"}
+{
+  "signal_key": "core-rank-visible-v2",
+  "version": 2,
+  "statement": "固定核心词组保持自然前十可见度",
+  "claim_kind": "observable",
+  "criterion": "同一固定词组至少三个词自然排名不高于10",
+  "direction": "support",
+  "dimension": "keyword",
+  "summary": "核心词自然位仍靠前",
+  "evidence": "填写源字段、值和观测时间",
+  "source": {
+    "mcp": "sellersprite-mcp",
+    "tool": "traffic_keyword",
+    "entity": "目标ASIN",
+    "scope": "child_keyword_rank",
+    "observed_at": "2026-10-16T00:00:00+00:00",
+    "payload": {"keyword": "example", "rank": 2},
+    "reference": "snapshots/任务/原始响应.json"
+  }
+}
 ```
 
-字段规则：
+示例日期和指标只是格式，不可当真实证据。`source.observed_at` 使用源观测日期，不是采集日期。无源时间不参与独立次数确认；仍可作为描述性观察留在报告。
 
-| 字段 | 规则 |
-| --- | --- |
-| `date` | 运行日期，建议 ISO 日期 |
-| `cadence` | `daily` 或 `weekly` |
-| `signal_key` | 稳定短横线 ID，同类信号必须复用同一个 key |
-| `dimension` | `price`、`traffic`、`review`、`supply-chain`、`capital` 等 |
-| `status` | 只允许 `new`、`watching`、`confirmed`、`reversed`、`archived` |
-| `summary` | 一句话中文说明信号 |
-| `evidence` | 中文说明证据口径 |
-| `confidence` | `high`、`medium`、`low` |
+事件 ID 根据假设版本、MCP、工具、实体、scope、源日期与 payload 生成；重复读取、报告改写和周报引用都不会产生新证据。payload 只保留相关原始指标，不包含本次生成时间、总结、点赞数等会虚增事件的字段。评论没有原 ID 时使用父体、作者、日期、标题、内容、SKU 的指纹；点赞变化不算新评论。
 
-## 信号生命周期
+评论事件须有 `source.type:review`、主题的 `source.polarity:positive/negative` 和 `claim_polarity`。混合评价必须拆成不同主题，不能按星级代替主题判断。正向拉链评价不能支持“拉链缺陷”假设；每条证据写明具体变体。
 
-- `new`
-  - 首次出现的新信号
-- `watching`
-  - 多次出现但证据不足，尚未达到确认阈值
-- `confirmed`
-  - 同类证据累计达到 `memory.signal_confirmation_threshold`
-- `reversed`
-  - 新证据与历史判断相反
-- `archived`
-  - 不再影响当前策略，但保留历史
+## 状态与版本
 
-旧结论被推翻时标记 `reversed`，不要删除。
+- `new`：一个独立观察，尚未确认。
+- `watching`：证据不足、过期、支持/反证冲突或历史结论待审查。
+- `confirmed`：只针对 observable 声明，默认至少 3 个独立源观测日、跨度至少 7 天、都在 45 天有效期内且无反证。
+- `reversed`：独立反证达到同等门槛且有效期内没有支持；单条反证不立即推翻。
+- `archived`：人工复盘归档，保留全部历史。
 
-## 日报规则
+`causal/financial` 不因公开代理重复出现自动确认。业务因果需另外记录对照实验、实测结果与复盘；监控脚本不代替验证。证据过期重新待观察，不以 lifetime 次数瞬间恢复 confirmed。
 
-日报只做轻量 memory 更新：
+旧假设含义改变时新建 signal_key/version，不改旧 statement 继承旧次数。归档或人工纠错需追加审计说明，不删除旧证据。
 
-- 判断本次变化是噪音、延续、异常、趋势反转，还是新信号
-- 只有满足任一条件才进入 memory：
-  - 影响价格、流量、Review、上新、断货、库存或雷达评分
-  - 连续出现并可能形成趋势
-  - 与历史判断相反
-  - 需要周报复盘
-- 普通日内小波动不进入 memory，只在日报正文说明
+## 更新与迁移
 
-## 周报规则
+```bash
+python3 scripts/update_memory.py --workspace <workspace> --task-id <task-id> \
+  --date YYYY-MM-DD --events <events.json>
+```
 
-周报必须复盘 memory：
+events.json 为事件数组。无新事件可省略 `--events`，仅复核到期状态。旧 `--summary --confidence` 等无来源计数接口已移除。
 
-- 更新 `rolling-memory.md` 的稳定模式和关键拐点
-- 复盘 `hypotheses.yaml` 中所有 `new`、`watching`、`confirmed`、`reversed` 状态假设
-- 将达到确认阈值的信号升级为 `confirmed`
-- 将被相反证据推翻的判断标为 `reversed`
-- 将不再影响当前策略的历史信号标为 `archived`
+首次升级加 `--migrate-legacy`：备份原 hypotheses，保留旧 evidence、notes 和 legacy 计数；新证据计数归零、未归档的旧状态改为 watching。历史 ledger 和报告不重写。
 
-## 假设处理
-
-假设用于表达尚未完全确认的战略判断，例如：
-
-- 该竞品是流量型选手
-- 低价可能是清库存而非价格战
-- 该品牌具备供应链复用优势
-
-每个假设至少包含：
-
-- `id`
-- `statement`
-- `status`
-- `evidence_count`
-- `contradiction_count`
-- `confidence`
-- `last_reviewed`
-- `next_review`
-
-状态只允许：
-
-- `new`
-- `watching`
-- `confirmed`
-- `reversed`
-- `archived`
-
-## 噪音控制
-
-不要把所有变化都写入 memory。优先保留：
-
-- 反复出现的变化
-- 与资金效率、供应链效率、转化效率、流量效率相关的变化
-- 会影响下周策略的变化
-- 反转历史判断的变化
-
-无法判断的信号保留为 `watching`，并明确需要哪些后续证据。
+写入使用任务锁、原子文件替换，ledger 先提交后重放生成视图。中途失败重跑同一输入，不重复计数。不修改原始源事件方向来覆盖历史；纠错使用新的版本并明确被纠正事件。

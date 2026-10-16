@@ -6,6 +6,14 @@ The format is intentionally simple and optimized for release notes and repositor
 
 ## [Unreleased]
 
+### Evidence Workflow v2 - 2026-10-16
+
+- 新增精确父子体校验、原始响应留存、完整词表与分组对照；用去重、有效期和独立观测日替代累计复读确认。保留历史记录，新增行动验收、周/月复盘、幂等发布及 HTML/PNG 展示卡测试。
+- Added strict ASIN/parent matching, original response retention, complete keyword pagination checks and separate source timestamps.
+- Added fixed peer cohorts, explicit unknown financial dimensions, provisional relative alerts and an action/outcome ledger.
+- Replaced lifetime evidence counting with source-event deduplication, independent observation days, expiry and conflict handling; legacy evidence remains auditable.
+- Added idempotent daily publishing, weekly/monthly reviews, data-driven HTML/PNG cards and regression tests.
+
 ### Added
 
 - Added report-card generation rules for converting monitor daily and weekly outputs into compact HTML + PNG presentation cards
