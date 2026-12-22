@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import statistics
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -53,11 +54,23 @@ def timestamp(value):
     return str(value)
 
 
+@contextmanager
+def reading(name):
+    """Whatever goes wrong while reading a page, say which page it is and what to do about it."""
+    try:
+        yield
+    except (ValueError, KeyError, TypeError, AttributeError) as error:
+        reason = error if type(error) is ValueError else f"unexpected response ({type(error).__name__}: {error})"
+        # A run cannot do without these four, so setting one aside only leads to the next error.
+        required = name in {"detail", "lookup_exact", "reviews", "peer_lookup"}
+        aside = "" if required else f", or rename a failed page to failed_{name}"
+        raise ValueError(f"{name}: {reason}; retry it{aside}") from error
+
+
 def payload(call):
     result = call["result"]
-    name = call.get("name", "call")
     if result.get("isError"):
-        raise ValueError(f"{name}: MCP error result; retry it, or rename a failed page to failed_{name}")
+        raise ValueError("MCP error result")
     blocks = [json.loads(x["text"]) for x in result.get("content", []) if x.get("type") == "text"]
     blocks = [x for x in blocks if list(x) != ["billing"]]  # Billing arrives as its own block.
     if len(blocks) != 1:
@@ -66,8 +79,7 @@ def payload(call):
     if not {"code", "data", "error"} & set(body):
         return current_data(call, body)
     if body.get("code") != "OK" or "data" not in body:
-        raise ValueError(f"{name}: source rejected request: {body.get('code') or body.get('error')}; "
-                         f"retry it, or rename a failed page to failed_{name}")
+        raise ValueError(f"source rejected request: {body.get('code') or body.get('error')}")
     return body["data"]
 
 
@@ -103,7 +115,7 @@ def current_data(call, body):
             return {"items": rows, "total": body["summary"].get("keywordCount"),
                     "month": body.get("dataMonth"), "analyzed": analyzed.get(target)}
     except KeyError as error:
-        raise ValueError(f"{tool} lacks {error}; retry without includeFields") from error
+        raise ValueError(f"{tool} lacks {error} (leave includeFields out)") from error
     raise ValueError(f"Unsupported source tool: {tool}")
 
 
@@ -142,17 +154,18 @@ def normalize_keywords(calls, asin, marketplace):
     rows, totals, pages, sizes, signatures = [], set(), [], set(), set()
     months, analyzed = [], True
     for call in calls:
-        data = payload(call)
-        query = keyword_query(call, data)
-        if query["asin"] != asin or query["marketplace"] != marketplace:
-            raise ValueError("Keyword target mismatch")
+        with reading(call.get("name", "call")):
+            data = payload(call)
+            query = keyword_query(call, data)
+            if query["asin"] != asin or query["marketplace"] != marketplace:
+                raise ValueError("Keyword target mismatch")
+            if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+                raise ValueError("OK response lacks keyword items (leave returnFields out)")
+            if not isinstance(data.get("total"), int):
+                raise ValueError("Missing keyword total")
         signature = {k: v for k, v in query.items() if k not in {"page", "returnFields"}}
         signatures.add(digest(signature))
         months.append(query.get("month"))
-        if not isinstance(data, dict) or not isinstance(data.get("items"), list):
-            raise ValueError("OK response lacks keyword items; retry without returnFields")
-        if not isinstance(data.get("total"), int):
-            raise ValueError("Missing keyword total")
         totals.add(data["total"])
         pages.append(query.get("page", 1))
         sizes.add(query["size"])
@@ -271,17 +284,23 @@ def build_snapshot(bundle, config, run_id, run_date, baseline=None):
     for call in calls.values():
         if not call["tool"].startswith("mcp__sellersprite_mcp__"):
             raise ValueError("Mixed MCP sources")
-    detail = payload(calls["detail"])
-    current = "items" in detail
-    if current:
-        detail = exact_item(detail["items"], asin)
+    for name in ("detail", "lookup_exact", "reviews"):
+        if name not in calls:
+            raise ValueError(f"{name}: required page missing from the input; retry it")
+    with reading("detail"):
+        detail = payload(calls["detail"])
+        current = "items" in detail
+        if current:
+            detail = exact_item(detail["items"], asin)
+        price = detail["price"]
     if detail.get("asin") != asin or detail.get("marketplace") != market:
         raise ValueError("Detail identity mismatch")
-    lookup = exact_item(payload(calls["lookup_exact"])["items"], asin)
+    with reading("lookup_exact"):
+        lookup = exact_item(payload(calls["lookup_exact"])["items"], asin)
     if not detail.get("parent") or detail["parent"] != lookup.get("parent"):
         raise ValueError("Parent identity missing or disagrees between tools")
     product = product_record(lookup)
-    product.update({"price_child": detail["price"], "coupon_child": detail.get("coupon"),
+    product.update({"price_child": price, "coupon_child": detail.get("coupon"),
                     "bsr_detail": detail.get("bsrRank"), "variations": detail.get("variationList", []),
                     "variation_count": detail.get("variations"), "subcategory": detail.get("subcategories", []),
                     "source_updated_at": timestamp(detail.get("updatedTime"))})
@@ -297,12 +316,13 @@ def build_snapshot(bundle, config, run_id, run_date, baseline=None):
     for name, call in calls.items():
         if not name.startswith("watch_keyword_"):
             continue
-        query = call["args"]["request"]
-        if query["asin"] != asin or query["marketplace"] != market:
-            raise ValueError("Fixed keyword target mismatch")
-        data = payload(call)
-        if not isinstance(data.get("items"), list):
-            raise ValueError("Fixed keyword response lacks items")
+        with reading(name):
+            query = call["args"]["request"]
+            if query["asin"] != asin or query["marketplace"] != market:
+                raise ValueError("Fixed keyword target mismatch")
+            data = payload(call)
+            if not isinstance(data.get("items"), list):
+                raise ValueError("Fixed keyword response lacks items")
         key = query["keyword"].strip().casefold()
         matches = [x for x in data["items"] if x["keyword"].strip().casefold() == key]
         if len(matches) == 1:
@@ -316,19 +336,22 @@ def build_snapshot(bundle, config, run_id, run_date, baseline=None):
                           ("not_returned_in_complete_set" if traffic["complete"] else "unknown_partial"),
                           "natural_rank": row["natural_rank"] if row else None,
                           "exposure_share": row["exposure_share"] if row else None})
-    reviews_data = payload(calls["reviews"])
-    reviews = [review_record(x, product["parent_asin"], config.get("collection", {}).get(
-        "source_calendar_timezone", "Asia/Shanghai")) for x in reviews_data["items"]]
+    with reading("reviews"):
+        reviews_data = payload(calls["reviews"])
+        reviews = [review_record(x, product["parent_asin"], config.get("collection", {}).get(
+            "source_calendar_timezone", "Asia/Shanghai")) for x in reviews_data["items"]]
     old_ids = {r["event_id"] for r in (old_v2 or {}).get("reviews", {}).get("items", [])}
     old_latest = (baseline or {}).get("summary", {}).get("latest_review_date")
     if old_v2:
         old_latest = old_v2["reviews"].get("latest_date")
     new_reviews = [r for r in reviews if r["event_id"] not in old_ids and old_latest and r["date"] > old_latest]
     peers = []
-    peer_items = payload(calls["peer_lookup"])["items"] if "peer_lookup" in calls else []
+    with reading("peer_lookup"):
+        peer_items = payload(calls["peer_lookup"])["items"] if "peer_lookup" in calls else []
     seen_parents = {product["parent_asin"]}
     for peer in config.get("comparison", {}).get("peers", []):
-        row = exact_item(peer_items, peer["asin"])
+        with reading("peer_lookup"):
+            row = exact_item(peer_items, peer["asin"])
         if row.get("parent") in seen_parents or row.get("parent") != peer["parent_asin"]:
             raise ValueError("Peer parent duplicated or changed")
         # asin_detail no longer returns a node path, so the target's own list row supplies it.

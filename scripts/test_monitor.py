@@ -280,6 +280,34 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "failed_traffic_page2"):  # Says which page and what to do about it.
             build_snapshot(bundle, {**config(), "marketplace": "US", "targets": {"asin": "TESTASIN01"}}, "r", "2026-12-01")
 
+    def test_unreadable_page_is_named_and_a_required_one_is_never_renamed(self):
+        def text(*blocks):
+            return {"content": [{"type": "text", "text": x} for x in blocks]}
+        billing = json.dumps({"billing": {"units": 1}})
+        shapes = [{"isError": True, "content": []}, text(), text(billing), text("Gateway Time-out"), text("null", billing),
+                  text("[]", billing), text("{}", billing), text("{}", "{}"), text('{"code": "QUOTA"}'),
+                  text('{"error": {"code": "QUOTA"}}', billing),
+                  text('{"items": null, "reviews": null, "summary": null}', billing),
+                  text('{"items": [], "reviews": [{}], "summary": {}}', billing)]
+        cfg = {**config(), "marketplace": "US", "targets": {"asin": "TESTASIN01"}, "comparison": {"peers": [
+            {"asin": "PEER", "parent_asin": "PEERPARENT", "role": "direct", "reason": "synthetic"}]}}
+        bundle = current_bundle()
+        for name in bundle["calls"]:
+            for shape in shapes:
+                with self.subTest(page=name, shape=shape):
+                    calls = {**bundle["calls"], name: {**bundle["calls"][name], "result": shape}}
+                    with self.assertRaises(ValueError) as caught:
+                        build_snapshot({**bundle, "calls": calls}, cfg, "r", "2026-12-01")
+                    message = str(caught.exception)
+                    self.assertTrue(message.startswith(name + ": "), message)
+                    self.assertIn("retry it", message)
+                    # A run cannot do without the other four, so renaming them only leads to the next error.
+                    self.assertEqual(f"failed_{name}" in message, name == "traffic_page1", message)
+        for name in ("detail", "lookup_exact", "reviews", "peer_lookup"):
+            calls = {("failed_" * (key == name)) + key: call for key, call in bundle["calls"].items()}
+            with self.assertRaisesRegex(ValueError, f"^{name}: "):
+                build_snapshot({**bundle, "calls": calls}, cfg, "r", "2026-12-01")
+
     def test_current_review_date_is_the_calendar_day(self):
         result = review_record({"id": "US1", "date": "2026-09-19T00:00:00.000Z"}, "P", "America/New_York")
         self.assertEqual(result["date"], "2026-09-19")

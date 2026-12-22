@@ -52,7 +52,7 @@ keyword_asin_list(marketplace="US", asins=[目标], dataRange="LAST_30_DAYS", or
 JSON 顶层含 `schema_version:2, source, marketplace, asin, collection_mode, calls`。
 每个 call 原样保存 `{tool,args,retrieved_at,result}`，result 为 MCP 响应，数据块和 billing 块都留着。
 `run_monitor.py` 直接读新版返回，不用先转换；以前存下的旧格式输入包照常能读。
-必需 call 名称：`detail`、`lookup_exact`、`reviews`；关键词各页 `traffic_page1` 等；已设对照需 `peer_lookup`。失败尝试另命名保留（如 `failed_traffic_page2`），不混入有效分页，否则当天整份停下。
+必需 call 名称：`detail`、`lookup_exact`、`reviews`；关键词各页 `traffic_page1` 等；已设对照需 `peer_lookup`。失败尝试另命名保留（如 `failed_traffic_page2`），不混入有效分页，否则当天整份停下，报错会写明是哪一页。必需的几页和 `peer_lookup` 要重试成功才行，只改名不够。
 所有文件保存在任务 snapshots，不进入技能仓库。源数据更新时间缺失要写 null，不以抓取时间代替。
 
 `assessment.json` 包含 `headline`、`findings`（label/text/kind/evidence，可加 card_text）、`events` 数组和 `actions` 数组。事实/推断/提案分别标明，不由模板硬编码竞争策略。事件格式见 memory-playbook。
