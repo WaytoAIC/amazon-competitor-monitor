@@ -127,7 +127,7 @@ def update(workspace, task_id, events, run_date, migrate_legacy=False):
                 write_json(backup, data)
             migrate(data, run_date)
         ledger_text = ledger_path.read_text() if ledger_path.exists() else ""
-        ledger = [json.loads(line) for line in ledger_text.splitlines() if line.strip()]
+        ledger = [json.loads(line) for line in ledger_text.split("\n") if line.strip()]
         known = {}
         # Replay repairs interruption after ledger commit but before view writes.
         for record in ledger:

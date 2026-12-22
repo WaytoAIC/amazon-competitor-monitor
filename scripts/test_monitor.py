@@ -457,6 +457,18 @@ class SameDateRerunTests(unittest.TestCase):
         self.periods = [self.root / name for name in ("docs/weekly.md", "docs/monthly.md",
                                                       "snapshots/test/2027-02-01.weekly.json")]
 
+    def assess(self, *actions):
+        """The next runs carry these actions: (id, what to do)."""
+        same = {"status": "proposed", "owner": "me", "trigger": "t", "baseline": "b", "metric": "m", "acceptance": "a",
+                "review_on": "2027-03-01"}
+        (self.root / "assessment.json").write_text(json.dumps({
+            "headline": "test", "actions": [{**same, "id": name, "action": text} for name, text in actions]}))
+
+    def set_zone(self, zone):
+        cfg = json.loads((self.root / "tasks/test.yaml").read_text())
+        cfg["collection"] = {**cfg.get("collection", {}), "source_calendar_timezone": zone}
+        (self.root / "tasks/test.yaml").write_text(json.dumps(cfg))
+
     def publish(self, run_id, pages, day="2027-02-01", price=10):
         """Publish one day; returns what the runner said and what the reader sees."""
         bundle = current_bundle()
@@ -486,9 +498,7 @@ class SameDateRerunTests(unittest.TestCase):
         self.assertTrue(json.loads(self.periods[2].read_text())["traffic"]["complete"])
 
     def test_complete_rerun_keeps_a_list_written_right_under_the_report(self):
-        action = {"id": "act-1", "status": "proposed", "owner": "me", "trigger": "t", "action": "第一行\n第二行", "baseline": "b",
-                  "metric": "m", "acceptance": "a", "review_on": "2027-03-01"}
-        (self.root / "assessment.json").write_text(json.dumps({"headline": "test", "actions": [action]}))
+        self.assess(("act-1", "第一行\n第二行"))
         self.publish("part", self.PAGES[:1])
         for path in self.periods[:2]:
             path.write_text(path.read_text() + "- 我补一条：周三谈价\n")
@@ -499,6 +509,52 @@ class SameDateRerunTests(unittest.TestCase):
             self.assertEqual(text.count("- act-1 / proposed：第一行 第二行；验收：a；结果：未验证。"), 1)
             self.assertEqual(text.count("第二行"), 1)  # Nothing of the replaced report is left behind.
             self.assertTrue(text.endswith("\n- 我补一条：周三谈价\n"))
+
+    def test_complete_rerun_removes_only_the_action_lines_it_wrote(self):
+        self.assess(("act-1", "换主图"), ("act-2", "调价"), ("act-3", "补评论"))
+        self.publish("part", self.PAGES[:1])
+        mine = "- act-1 / completed：主图已换；验收：点击率；结果：涨了 12%"  # Written by hand the way the tool words it.
+        note = "- 批注：供应商同意了\n"
+        weekly, monthly = self.periods[:2]
+        weekly.write_text(weekly.read_text().replace("- act-2", note + "- act-2") + mine + "\n")
+        monthly.write_text(monthly.read_text() + mine + "\n")
+        self.publish("full", self.PAGES)
+        for path in (weekly, monthly):
+            text = path.read_text()
+            self.assertIn("关键词采集：3 / 3（完整）", text)
+            self.assertEqual([text.count(f"- act-{number} / proposed") for number in (1, 2, 3)], [1, 1, 1])
+            self.assertTrue(text.endswith(mine + "\n"))
+        self.assertIn(note + mine, weekly.read_text())  # The note stays, below the new action lines.
+
+    def test_complete_rerun_removes_action_lines_an_earlier_version_split(self):
+        self.assess(("act-1", "第一行\n第二行"))
+        self.publish("part", self.PAGES[:1])
+        weekly = self.periods[0]
+        weekly.write_text(weekly.read_text().replace("第一行 第二行", "第一行\n第二行"))
+        self.publish("full", self.PAGES)
+        self.assertEqual(weekly.read_text().count("第二行"), 1)
+
+    def test_an_unusable_time_zone_only_costs_the_note(self):
+        for number, zone in enumerate((None, "", 8, 480.5, "US", "北京时间", "UTC+8", "Asia/Nowhere")):
+            with self.subTest(zone=zone):
+                self.set_zone(zone)
+                self.assertNotIn("数据实际是", self.publish(f"zone-{number}", self.PAGES, "2027-02-02")[1])
+
+    def test_the_day_retrieved_follows_the_time_zone_of_the_task(self):
+        bundle = current_bundle()
+        for call in bundle["calls"].values():
+            call["retrieved_at"] = "2027-02-01T17:30:00Z"  # Already the 2nd in Shanghai, still the 1st in Los Angeles.
+        with patch(f"{__name__}.current_bundle", lambda: copy.deepcopy(bundle)), \
+                patch.object(self, "PAGES", [{**x, "retrieved_at": "2027-02-01T17:30:00Z"} for x in self.PAGES]):
+            self.assertNotIn("数据实际是", self.publish("shanghai", self.PAGES, "2027-02-02")[1])
+            self.set_zone("America/Los_Angeles")
+            self.assertIn("数据实际是 2027-02-01 取的（按 America/Los_Angeles）",
+                          self.publish("los-angeles", self.PAGES, "2027-02-02")[1])
+
+    def test_actions_with_unusual_line_breaks_can_be_read_back(self):
+        self.assess(("act-1", "第一行\u2028第二行"))
+        self.publish("day-1", self.PAGES, "2027-02-02")
+        self.assertIn("第一行", self.publish("day-2", self.PAGES, "2027-02-03")[1])
 
     def test_reports_say_when_the_data_was_really_retrieved(self):
         said = "数据实际是 2026-12-01 取的（按 Asia/Shanghai）"
@@ -518,6 +574,20 @@ class SameDateRerunTests(unittest.TestCase):
         self.assertNotIn("None", report)
         # The next price is compared with the last day that had one.
         self.assertIn("价格比 2027-02-02 从 $10.00 变到 $15.00", self.publish("day-3", self.PAGES, "2027-02-04", 15)[1])
+
+    def test_a_price_of_zero_is_shown_but_not_compared(self):
+        self.publish("day-1", self.PAGES, "2027-02-02")
+        for day in ("2027-02-03", "2027-02-04"):
+            _, report = self.publish(day, self.PAGES, day, price=0)
+            self.assertIn("| 子体价格 | $0.00 | TESTASIN01 |", report)
+            self.assertNotIn("变到", report)
+
+    def test_a_missing_rank_is_unknown(self):
+        bundle = current_bundle()
+        for name in ("detail", "lookup_exact"):
+            bundle["calls"][name] = edited(bundle["calls"][name], lambda x: x["items"][-1].update(bsr=None))
+        with patch(f"{__name__}.current_bundle", lambda: copy.deepcopy(bundle)):
+            self.assertIn("| BSR | detail 未知 / lookup 未知 |", self.publish("day-1", self.PAGES, "2027-02-02")[1])
 
     def test_worse_rerun_never_touches_a_written_period_report(self):
         for good in (self.PAGES, self.PAGES[:1]):

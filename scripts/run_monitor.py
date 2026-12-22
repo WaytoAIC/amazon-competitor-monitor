@@ -52,7 +52,7 @@ def assess_alerts(snapshot, history, config):
     priced = [x for x in history if x.get("schema_version") == 2 and x["date"] < snapshot["date"]
               and x["product"]["parent_asin"] == snapshot["product"]["parent_asin"] and x["product"].get("price_child")]
     price = snapshot["product"]["price_child"] if priced else None
-    if price is not None:
+    if price:  # Zero is shown as it came, but it is no price to compare with.
         latest = max(priced, key=lambda x: (x["date"], x["collected_at"]))
         old_price = latest["product"]["price_child"]
         price_change = abs(price / old_price - 1)
@@ -63,24 +63,28 @@ def assess_alerts(snapshot, history, config):
     return result
 
 
-def with_report(text, marker, body, complete=False):
+def with_report(text, marker, body, complete=False, own=()):
     """The document with this report added, or None when the one already under its marker stays.
 
     A period report with complete keywords takes the place of an incomplete one. Reports from before the
     完整/不完整 tag count as incomplete when their two numbers differ, such as "0 / None".
+    own: the action lines the replaced report ended with. Everything else written under it stays.
     """
     if marker not in text:
         return text.rstrip() + f"\n\n{marker}\n{body.rstrip()}\n"
-    # A period report ends with one line and its own action lines under the last heading. What follows is not ours.
+    # A period report ends with one line under the last heading. Of what follows, only the action lines are ours.
     last = "监控效用" if "monthly" in marker else "策略与结果"
     old = complete and re.search(re.escape(marker) + r"\n### .*?\n关键词(?:完整)?采集：(\S+) / (\S+?)(?:（(完整|不完整)）)?；"
-                                 r".*?\n#### " + last + r"\n\n[^\n]+(?:\n- [^\n]* / [a-z_]+：[^\n]*；结果：[^\n]*)*", text, re.S)
+                                 r".*?\n#### " + last + r"\n\n[^\n]+", text, re.S)
     if not old or "\n<!-- " in old.group():
         return None
     done, total, tag = old.groups()
     if tag == "完整" or (not tag and done == total):
         return None
-    return text[:old.start()] + f"{marker}\n{body.rstrip()}" + text[old.end():]
+    rest = text[old.end():]
+    end = re.search(r"\n(?=#|<!-- )|$(?!\n)", rest).start()
+    kept = "\n".join(line for line in rest[:end].split("\n") if line not in own)
+    return text[:old.start()] + f"{marker}\n{body.rstrip()}" + kept + rest[end:]
 
 
 def append_once(path, marker, body):
@@ -114,7 +118,7 @@ def period_written(workspace, config, cadence, day):
 def record_actions(path, actions, run_date):
     path = Path(path)
     text = path.read_text() if path.exists() else ""
-    records = [json.loads(line) for line in text.splitlines() if line.strip()]
+    records = [json.loads(line) for line in text.split("\n") if line.strip()]
     known = {r["event_id"] for r in records}
     for action in actions:
         for field in ("id", "status", "owner", "trigger", "action", "baseline", "metric", "acceptance", "review_on"):
@@ -141,7 +145,18 @@ def shown(value, form="{}"):
 
 
 def one_line(text):
-    return re.sub(r"\s*\n\s*", " ", str(text).strip())
+    return re.sub(r"\s*[\r\n]\s*", " ", str(text).strip())
+
+
+def action_line(action):
+    return (f"- {action['id']} / {action['status']}：{action['action']}；验收：{action['acceptance']}；"
+            f"结果：{action.get('outcome') or '未验证'}。")
+
+
+def written_action_lines(weekly_path):
+    """The action lines of the weekly report already written for this date, also as earlier versions broke them."""
+    actions = read_json(weekly_path).get("actions", [])[:3] if weekly_path.exists() else []
+    return {x for line in map(action_line, actions) for x in (one_line(line), *line.split("\n")) if x}
 
 
 def late_note(snapshot, config):
@@ -150,7 +165,8 @@ def late_note(snapshot, config):
     try:
         moment = datetime.fromisoformat(snapshot["collected_at"].replace("Z", "+00:00"))
         day = str((moment.astimezone(ZoneInfo(zone)) if moment.tzinfo else moment).date())
-    except (AttributeError, KeyError, ValueError):  # An unreadable time or zone only costs the note.
+    except (ArithmeticError, AttributeError, LookupError, OSError, TypeError, ValueError):
+        # An unreadable time or zone only costs the note.
         return ""
     return "" if day == snapshot["date"] else f"数据实际是 {day} 取的（按 {zone}）"
 
@@ -247,8 +263,7 @@ def periodic_report(workspace, config, snapshot, cadence):
     lines.extend(["", "#### 盈利模型雷达", "", "流量成本、转化率、供应链和资金：均缺直接证据，score=null。",
                   "", "#### 策略与结果", "", "最多复盘三个在途动作；提案不等于执行，不凭竞品估计宣称我方收益。"])
     for action in snapshot["actions"][:3]:
-        lines.append(one_line(f"- {action['id']} / {action['status']}：{action['action']}；验收：{action['acceptance']}；"
-                              f"结果：{action.get('outcome') or '未验证'}。"))
+        lines.append(one_line(action_line(action)))
     if cadence == "monthly":
         lines.extend(["", "#### 监控效用", "",
                       "预警命中率、提前量、误报率、节省时间及利润增量均需已登记预测和已测结果；没有记录时为未知。"])
@@ -325,8 +340,9 @@ def run(args):
         write_atomic(standalone, report_body + "\n")
         for cadence in due:
             document = workspace / config["outputs"][f"{cadence}_doc"]
+            own = written_action_lines(directory / f"{args.date}.weekly.json") if cadence == "weekly" else ()
             text = with_report(document.read_text() if document.exists() else "", period_marker(cadence, args.date),
-                               periodic_report(workspace, config, snapshot, cadence), snapshot["traffic"]["complete"])
+                               periodic_report(workspace, config, snapshot, cadence), snapshot["traffic"]["complete"], own)
             if text is None:
                 continue
             if cadence == "weekly":
