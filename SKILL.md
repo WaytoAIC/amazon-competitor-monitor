@@ -244,6 +244,8 @@ python3 {baseDir}/scripts/generate_report_card.py \
   --screenshot
 ```
 
+屏幕上出现「往前一周没有周报」时，这张卡是更早一周的，要告诉用户是哪一周。
+
 输出必须成对出现：
 
 - `docs/{task_id}-{date}-daily-card.html`

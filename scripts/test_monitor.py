@@ -444,13 +444,13 @@ class SameDateRerunTests(unittest.TestCase):
         (self.root / "tasks").mkdir()
         cfg = config()
         cfg.update(marketplace="US", targets={"asin": "TESTASIN01"}, cadences=["daily", "weekly"], outputs={
-            "snapshot_dir": "snapshots", "daily_doc": "docs/daily.md", "weekly_doc": "docs/weekly.md",
+            "snapshot_dir": "snapshots/test", "daily_doc": "docs/daily.md", "weekly_doc": "docs/weekly.md",
             "monthly_doc": "docs/monthly.md"})
         cfg["memory"]["action_ledger"] = "memory/test/actions.jsonl"
         (self.root / "tasks/test.yaml").write_text(json.dumps(cfg))
         (self.root / "assessment.json").write_text(json.dumps({"headline": "test"}))
         self.periods = [self.root / name for name in ("docs/weekly.md", "docs/monthly.md",
-                                                      "snapshots/2027-02-01.weekly.json")]
+                                                      "snapshots/test/2027-02-01.weekly.json")]
 
     def publish(self, run_id, pages, day="2027-02-01", price=10):
         """Publish one day; returns what the runner said and what the reader sees."""
@@ -512,6 +512,41 @@ class SameDateRerunTests(unittest.TestCase):
             line = next(x for x in report.splitlines() if x.startswith("- 告警："))
             self.assertIn(said, line) if said else self.assertNotIn("价格", line)
             self.assertEqual("关键词当天没和历史比" in line, not pages)  # The price was compared all the same.
+
+    def card(self, *options):
+        """Run the card script; returns the card and what it said on screen."""
+        done = subprocess.run([sys.executable, str(ROOT / "scripts/generate_report_card.py"), "--workspace",
+                               str(self.root), "--task-id", "test", "--html-out", str(self.root / "card.html"), *options],
+                              check=True, stdout=subprocess.PIPE)
+        return (self.root / "card.html").read_text(), done.stdout.decode()
+
+    def test_card_says_what_was_not_retrieved(self):
+        for run_id, pages, said in (("full", self.PAGES, "完整"), ("part", self.PAGES[:1], "局部采样"),
+                                    ("none", [], "没取到")):
+            path = Path(self.publish(run_id, pages)[0]["snapshot"])
+            path.write_text(json.dumps({**json.loads(path.read_text()), "peers": [
+                {"asin": "PEER", "brand": None, "role": "direct", "price_child": None,
+                 "monthly_units_parent_estimate": None}]}))
+            card, _ = self.card("--cadence", "daily", "--snapshot", str(path))
+            self.assertEqual([x for x in ("完整", "局部采样", "没取到") if x in card], [said])
+            self.assertNotIn("None", card)
+
+    def test_weekly_card_says_which_week_it_shows(self):
+        (self.root / "snapshots/test").mkdir(parents=True)
+        (self.root / "snapshots/test/2027-W04.weekly.json").write_text(json.dumps(  # Sorts after every 2027 date.
+            {"week_window": {"start": "2027-01-25", "end": "2027-01-31", "label": "2027-W04"}}))
+        first, second = "2027-01-26 至 2027-02-01", "2027-02-02 至 2027-02-08"
+        self.publish("week-1", self.PAGES)
+        self.publish("week-2-empty", [], "2027-02-08")
+        for options in ((), ("--date", "2027-02-08"), ("--date", "2027-02-10")):
+            card, said = self.card("--cadence", "weekly", *options)
+            self.assertIn(first, card)
+            self.assertIn(f"提醒：{(options or ('', '2027-02-08'))[1]} 往前一周没有周报，这张卡是 {first} 那周的", said)
+        self.publish("week-2-full", self.PAGES, "2027-02-08")
+        for options, week in (((), second), (("--date", "2027-02-10"), second), (("--date", "2027-02-01"), first)):
+            card, said = self.card("--cadence", "weekly", *options)
+            self.assertIn(week, card)
+            self.assertNotIn("提醒", said)
 
 
 class InstallTests(unittest.TestCase):

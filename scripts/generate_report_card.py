@@ -7,6 +7,7 @@ import json
 import shutil
 import subprocess
 import tempfile
+from datetime import date as calendar_date, timedelta
 from pathlib import Path
 
 
@@ -19,6 +20,10 @@ def pct(value):
     if value is None:
         return "N/A"
     return f"{value * 100:.2f}%"
+
+
+def money(value):
+    return "N/A" if value is None else f"${value:.2f}"
 
 
 def safe(value, fallback="N/A"):
@@ -43,10 +48,25 @@ def find_snapshot(workspace, task_id, cadence, date=None, snapshot=None):
             return matches[-1]
         return snap_dir / f"{date}.daily.json"
 
-    matches = sorted(snap_dir.glob("*.weekly.json"))
+    # Go by the week inside each file: an old name such as 2026-W13 sorts after every date.
+    ends = {path: (load_json(path).get("week_window") or {}).get("end") or ""
+            for path in sorted(snap_dir.glob("*.weekly.json"))}
+    matches = [path for path in ends if not date or ends[path] <= date]
     if not matches:
-        raise FileNotFoundError(f"No weekly snapshots under {snap_dir}")
-    return matches[-1]
+        raise FileNotFoundError(f"No weekly snapshots under {snap_dir}" + (f" up to {date}" if date else ""))
+    return sorted(matches, key=ends.get)[-1]
+
+
+def missing_week_note(snapshot_path, snapshot, date=None):
+    """The card falls back to an earlier week when the expected one has no report yet, so say which week it shows."""
+    if not date:
+        daily = [load_json(path) for path in snapshot_path.parent.glob("*.daily.json")]
+        date = max((x["date"] for x in daily if x.get("schema_version") == 2), default=None)
+    window = snapshot.get("week_window") or {}
+    if not date or not window.get("end") or window["end"] > str(calendar_date.fromisoformat(date) - timedelta(days=7)):
+        return ""
+    return (f"提醒：{date} 往前一周没有周报，这张卡是 {window.get('start')} 至 {window['end']} 那周的。"
+            "要新的一周，先用原日期补跑出周报再生成。")
 
 
 def normalize_week_label(snapshot):
@@ -296,16 +316,19 @@ CARD_CSS = r"""
 def evidence_html(snapshot, args, out_name):
     p, traffic = snapshot["product"], snapshot["traffic"]
     cadence_label = "周度复盘" if snapshot.get("cadence") == "weekly" else "证据日报"
+    window = snapshot.get("week_window")
+    period = f"{window['start']} 至 {window['end']}" if window else snapshot["date"]
+    collected = "完整" if traffic["complete"] else "局部采样" if traffic["retrieved_count"] else "没取到"
     metrics = "".join([
-        metric_card("子体价格", f"${p['price_child']:.2f}", p["asin"]),
+        metric_card("子体价格", money(p["price_child"]), p["asin"]),
         metric_card("父体月销量估计", p["monthly_units_parent_estimate"], "非子体真实订单"),
-        metric_card("关键词采集", f"{traffic['retrieved_count']} / {'未知' if traffic['total'] is None else traffic['total']}", "完整" if traffic["complete"] else "局部采样"),
+        metric_card("关键词采集", f"{traffic['retrieved_count']} / {'未知' if traffic['total'] is None else traffic['total']}", collected),
         metric_card("新评论事件", len(snapshot["reviews"]["new_since_baseline"]), "按日期、内容和变体去重"),
     ])
     words = "".join(f"<tr><td>{e(w['keyword'])}</td><td>{e(w['natural_rank'])}</td><td>{pct(w['exposure_share'])}</td></tr>"
                     for w in snapshot["watchlist"][:6])
-    peers = "".join(f"<tr><td>{e(r['brand'])}<small>{e(r['asin'])}</small></td><td>${r['price_child']:.2f}</td>"
-                    f"<td>{r['monthly_units_parent_estimate']}</td><td>{'直接' if r['role']=='direct' else '邻近场景'}</td></tr>"
+    peers = "".join(f"<tr><td>{e(r['brand'])}<small>{e(r['asin'])}</small></td><td>{money(r['price_child'])}</td>"
+                    f"<td>{e(r['monthly_units_parent_estimate'])}</td><td>{'直接' if r['role']=='direct' else '邻近场景'}</td></tr>"
                     for r in snapshot["peers"])
     findings = "".join(f"<li><b>{e(x['label'])}</b> {e(x['card_text'] if 'card_text' in x else x['text'])}</li>"
                        for x in snapshot.get("findings", [])[:3])
@@ -327,7 +350,7 @@ def evidence_html(snapshot, args, out_name):
     """
     return f'''<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
     <title>{e(snapshot['asin'])} {cadence_label}</title><style>{CARD_CSS}{css}</style></head><body>
-    <main class="card"><header class="header"><div><div class="eyebrow">{e(snapshot['asin'])} · {e(snapshot['marketplace'])} · {e(snapshot['date'])} · {cadence_label} v2</div>
+    <main class="card"><header class="header"><div><div class="eyebrow">{e(snapshot['asin'])} · {e(snapshot['marketplace'])} · {e(period)} · {cadence_label} v2</div>
     <h1>{e(snapshot.get('card_headline', snapshot['headline']))}</h1><p class="sub">{e(p['brand'])} · {e(p['sku'])}</p></div>
     <img class="product-photo" src="{e(args.image_url or p['image_url'])}" alt="{e(snapshot['asin'])}"></header>
     <div class="content"><div class="metrics">{metrics}</div><div class="evidence-grid">
@@ -399,6 +422,10 @@ def main():
     html_out.parent.mkdir(parents=True, exist_ok=True)
     html_out.write_text(html_text, encoding="utf-8")
     print(f"HTML: {html_out}")
+    if args.cadence == "weekly" and not args.snapshot:
+        note = missing_week_note(snapshot_path, snapshot, args.date)
+        if note:
+            print(note)
 
     if args.screenshot:
         write_png(html_out, png_out, args.width, args.height)
