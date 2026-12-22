@@ -14,28 +14,28 @@
 
 ```json
 {
-  "signal_key": "core-rank-visible-v2",
+  "signal_key": "core-ad-rank-visible-v2",
   "version": 2,
-  "statement": "固定核心词组保持自然前十可见度",
+  "statement": "固定核心词组保持广告位前十可见度",
   "claim_kind": "observable",
-  "criterion": "同一固定词组至少三个词自然排名不高于10",
+  "criterion": "同一固定词组至少三个词广告排名不高于10",
   "direction": "support",
   "dimension": "keyword",
-  "summary": "核心词自然位仍靠前",
+  "summary": "核心词广告位仍靠前",
   "evidence": "填写源字段、值和观测时间",
   "source": {
     "mcp": "sellersprite-mcp",
-    "tool": "traffic_keyword",
+    "tool": "keyword_asin_list",
     "entity": "目标ASIN",
-    "scope": "child_keyword_rank",
-    "observed_at": "2026-10-16T00:00:00+00:00",
-    "payload": {"keyword": "example", "rank": 2},
+    "scope": "child_keyword_ad_rank",
+    "observed_at": "2026-10-16 00:00:00",
+    "payload": {"keyword": "example", "adRank": 2},
     "reference": "snapshots/任务/原始响应.json"
   }
 }
 ```
 
-示例日期和指标只是格式，不可当真实证据。`source.observed_at` 使用源观测日期，不是采集日期。无源时间不参与独立次数确认；仍可作为描述性观察留在报告。
+示例日期和指标只是格式，不可当真实证据。`source.observed_at` 使用源观测日期，不是采集日期。无源时间不参与独立次数确认；仍可作为描述性观察留在报告。新版 `keyword_asin_list` 只给广告排名的观测时间（`matchedAsins[].adRankTime`），不给自然排名的，所以自然排名只作描述性观察。
 
 事件 ID 根据假设版本、MCP、工具、实体、scope、源日期与 payload 生成；重复读取、报告改写和周报引用都不会产生新证据。payload 只保留相关原始指标，不包含本次生成时间、总结、点赞数等会虚增事件的字段。评论没有原 ID 时使用父体、作者、日期、标题、内容、SKU 的指纹；点赞变化不算新评论。
 

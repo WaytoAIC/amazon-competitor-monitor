@@ -17,7 +17,7 @@ def event(day="2026-10-01", direction="support"):
     return {"signal_key": "test-visible", "version": 2, "statement": "可见自然排名在前十",
             "direction": direction, "summary": "排名观察", "dimension": "keyword", "evidence": "源排名",
             "criterion": "rank <= 10", "claim_kind": "observable",
-            "source": {"mcp": "sellersprite-mcp", "tool": "traffic_keyword", "entity": "TESTASIN01",
+            "source": {"mcp": "sellersprite-mcp", "tool": "keyword_asin_list", "entity": "TESTASIN01",
                        "scope": "child_keyword_rank", "observed_at": day,
                        "payload": {"rank": 2}, "reference": "synthetic-test.json"}}
 
@@ -221,12 +221,12 @@ class EvidenceTests(unittest.TestCase):
                         "retrieved_at": "2026-11-01T01:00:00Z", "result": {"content": [{
                             "type": "text", "text": json.dumps({"code": "OK", "data": data})}]}}
             traffic = page(1, 1, [{"keyword": "test", "trafficPercentage": 1}])
-            traffic.update(tool="mcp__sellersprite_mcp__traffic_keyword", retrieved_at="2026-11-01T01:00:00Z")
+            traffic.update(tool="mcp__sellersprite_mcp__keyword_asin_list", retrieved_at="2026-11-01T01:00:00Z")
             bundle = {"source": "sellersprite-mcp", "asin": "TESTASIN01", "marketplace": "US", "calls": {
                 "detail": call("asin_detail", {"asin": "TESTASIN01", "parent": "P", "marketplace": "US", "price": 10}),
-                "lookup_exact": call("competitor_lookup", {"items": [{"asin": "WRONG", "price": 99},
+                "lookup_exact": call("asin_list", {"items": [{"asin": "WRONG", "price": 99},
                     {"asin": "TESTASIN01", "parent": "P", "price": 10, "units": 50}]}),
-                "reviews": call("review", {"items": [], "total": 0}), "traffic_page1": traffic}}
+                "reviews": call("asin_review_list", {"items": [], "total": 0}), "traffic_page1": traffic}}
             (root / "raw.json").write_text(json.dumps(bundle))
             (root / "assessment.json").write_text(json.dumps({"headline": "test", "actions": [], "events": []}))
             args = SimpleNamespace(workspace=tmp, task_id="test", input=str(root / "raw.json"),

@@ -19,16 +19,19 @@
 
 ## Sellersprite 使用规则
 
+`sellersprite-mcp` 要接新版地址 `https://mcp.sellersprite.com/v2/mcp`，请求头 `secret-key` 不变。旧版接口已于 2026-12-08 停用，工具名、参数和返回格式都换了；以前接过的先改地址，重启后再用。
+
+每个工具都要传 `marketplace`。列表按 `page.nextCursor` 往下翻，`hasMore` 和 `truncated` 都是 false 才算取完；只有 `asin_review_list` 用页码（`page`、`size`）翻。传了 `includeFields` 就只返回点名的字段。
+
 ### `asin`
 
 优先组合：
 
-- `asin_detail_with_coupon_trend`
-- `asin_prediction`
-- `keepa_info`
-- `traffic_keyword_stat`
-- `traffic_source`
-- `review`
+- `asin_detail(asins=[ASIN])`：当前价格、Coupon、BSR、评分、变体
+- `asin_prediction_sales(asin=ASIN)`：近 14 个月逐日、逐月的销量和价格估算
+- `keepa_trend(asin=ASIN)`：价格、BSR、评分、评论数历史；Coupon 历史要点名 `metrics=["couponHistory","oneTimeCouponHistory"]`
+- `keyword_asin_list(asins=[ASIN])`：流量词明细；返回里的 `summary` 有各类型词数（`typeStats`）和自然词、广告词占比（`organicShare`、`adShare`）
+- `asin_review_list(asin=ASIN, sortField="DATE")`：按时间倒序取评论
 
 适合回答：
 
@@ -41,10 +44,10 @@
 
 优先组合：
 
-- `competitor_lookup` with `asins`
-- `traffic_listing`
-- `traffic_extend` 或 `keyword_order`
-- 必要时对关键 ASIN 单独补 `asin_prediction`
+- `asin_list(asins=[…])`：一次最多 40 个
+- `asin_related_list(asin=ASIN)`：关联商品；一次查一个 ASIN，只有近 30 天
+- `keyword_asin_list(asins=[…])`：一次最多 20 个，`matchedAsins` 标明每个词命中了哪些 ASIN；要按周或按月看 ABA 反查词和转化类型，用 `keyword_aba_list(asins=[…])`
+- 必要时对关键 ASIN 单独补 `asin_prediction_sales`
 
 适合回答：
 
@@ -57,8 +60,8 @@
 
 优先组合：
 
-- `competitor_lookup` with `sellerName`
-- `product_research` 作为补充筛查
+- `asin_list(keyword=店铺名, searchType="SELLER")`：返回后用 `sellerName`、`sellerId` 核对是不是目标店铺
+- `asin_list` 换成价格、销量、评分等筛选条件，作为补充筛查
 
 适合回答：
 
@@ -70,9 +73,9 @@
 
 优先组合：
 
-- `competitor_lookup` with `brand`
-- `market_brand_concentration` when category or `nodeIdPath` is known
-- 必要时补 `keyword_research` 或 `keyword_miner`
+- `asin_list(brandInclude=[品牌名], orderField="total_amount")`
+- 已知类目时用 `category_top_list(categoryId=完整路径, dimension="brand")`；完整路径先用 `category_search(keyword=类目名)` 查，只传末级节点 ID 会查空
+- 必要时补 `keyword_batch_info(keywords=[…])`（查已知词）或 `keyword_related_list(seedKeyword=种子词)`（扩词）
 
 适合回答：
 
@@ -164,7 +167,7 @@
 
 | 雷达维度 | Sellersprite 代理指标 | Sorftime 代理指标 | 置信度规则 |
 | --- | --- | --- | --- |
-| 流量效率 | `traffic_keyword_stat`、`traffic_source`、`traffic_extend`、`keyword_order`、关键词排名和流量占比 | 商品流量词、商品搜索表现、商品榜单位置 | 仅证明可见度；缺获客成本时效率未知 |
+| 流量效率 | `keyword_asin_list`（含 `summary` 的各类型词数）、`keyword_aba_list`、关键词排名和流量占比 | 商品流量词、商品搜索表现、商品榜单位置 | 仅证明可见度；缺获客成本时效率未知 |
 | 转化效率 | 评分、评论数、Review 内容、价格带、Coupon、Listing 质量 | 评分、评论、价格、商品详情和趋势 | 仅证明口碑/内容状态；缺真实点击订单时效率未知 |
 | 供应链效率 | 上新节奏、变体结构、品类聚焦、价格带稳定性、断货或 BSR 波动 | 商品池、上新、价格趋势、类目趋势 | 默认不超过 `medium`，除非用户补内部供应链数据 |
 | 资金实力 | 库存深度代理、低价持续时间、补货节奏、广告覆盖、产品矩阵 | 商品池深度、榜单持续性、价格策略 | 默认不超过 `medium`，除非用户补库存和资金数据 |

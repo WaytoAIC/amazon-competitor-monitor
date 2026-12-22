@@ -10,32 +10,48 @@ Python 3 + PyYAML。`run_monitor.py` 目前仅处理 `sellersprite-mcp` 的 `asi
 
 1. 读配置、current-state、近期 signal-ledger、行动账本、最近报告和有效快照。
 2. 只调用配置内 MCP。工具不可用时记录运行失败/缺失，不冒充新业务观察。
-3. 获取 `asin_detail`、`competitor_lookup`、`review`、`traffic_keyword`；对照组使用同一 `competitor_lookup`。
-4. `competitor_lookup` 的 `variation:N` 可能返回全部兄弟变体，`Y` 也可能选代表子体。必须按 `item.asin == target` 精确匹配；未找到则同源分页补取，禁止用首条替代。父体变化重建可比基线。
-5. 关键词日常 `collection_mode:light` 可取 Top20 + 固定词查询；首次、每周与异常深查使用 `full`。分页参数和排序保持一致，验证各页 total 相同、页号连续、关键词唯一、retrieved_count == total。失败最多重试 2 次，可缩到 size20；改变 size 后整套分页重启。取不到全量标 partial，不推断丢失词。
-6. `returnFields` 可能令 `OK` 响应缺少 `items/total`；这不是采集成功。重试去掉字段过滤，并保留失败响应。
+3. 按下面的参数获取 `asin_detail`、`asin_list`、`asin_review_list`、`keyword_asin_list`；对照组使用同一 `asin_list`。
+4. `asin_list` 传 `asins` 时返回所列的每个 ASIN；按关键词、品牌或店铺查时，返回的可能是代表子体或兄弟变体。必须按 `item.asin == target` 精确匹配；未找到则同源分页补取，禁止用首条替代。父体变化重建可比基线。
+5. 关键词日常 `collection_mode:light` 取 Top20；首次、每周与异常深查使用 `full`。分页参数和排序保持一致，按 `page.nextCursor` 翻到 `hasMore` 和 `truncated` 都是 false，验证各页 `summary.keywordCount` 相同、页码连续、关键词唯一、retrieved_count == `summary.keywordCount`。失败最多重试 2 次，可缩到 size20；改变 size 后整套分页重启。取不到全量标 partial，不推断丢失词。
+6. 固定词只在已取回的页里找；没取全时找不到的词记 `unknown_partial`。单独查「某个 ASIN 在某个词下的排名」，这一步目前没有替代，需要手动到卖家精灵网页上看，或者改跑 `full`。
+7. `includeFields` 只返回点名的字段；响应缺少 `items`、`page` 或 `summary` 不是采集成功。重试去掉字段过滤，并保留失败响应。`summary.asins[].analyzed` 为 false 表示源还没分析这个 ASIN，空结果是未知，不是零。
+
+```text
+asin_detail(marketplace="US", asins=[目标])
+asin_list(marketplace="US", asins=[目标, 对照…],
+          includeFields=["title","brand","imageUrl","parent","price","monthlySales","amzUnit","amzUnitDate",
+                         "bsr","rating","reviewCount","fulfillment","sku","nodeIdPath"])
+asin_review_list(marketplace="US", asin=目标, sortField="DATE", sortOrder="DESC", size=100)
+keyword_asin_list(marketplace="US", asins=[目标], dataRange="LAST_30_DAYS", orderField="trafficShare",
+                  includeFields=["keyword","trafficShare","searchesRank","matchedAsins"],
+                  page={"cursor":0,"size":20})
+```
+
+`amzUnit` 不点名不返回。`asin_review_list` 的 `allStarsDone` 为 false 表示评论还没抓完，稍后再查一次。
 
 ## 字段契约
 
 | 字段 | 实际含义 | 禁止推论 |
 | --- | --- | --- |
-| competitor_lookup.units | 父体月销量估计 | 子体实际销量、精确当日订单 |
+| asin_list.monthlySales | 父体月销量估计 | 子体实际销量、精确当日订单 |
 | amzUnit / amzUnitDate | 子体近 30 日销量源值及日期，可能为平台估计/档位 | 精确真实订单 |
 | price | 所返回子体报价 | 整个父体统一成交价 |
-| traffic_keyword 默认 month 省略 | 近 30 天搜索曝光收录词 | 昨日流量 |
-| trafficPercentage | 估计曝光份额 | 点击率、转化率、订单份额 |
-| searchesRankTimeFrom/To | ABA 周搜索频率排名窗口 | 整份流量数据的周期 |
-| rankPosition.updatedTime | 该自然排名的观测时间 | 本次采集时间 |
-| review | 父体评论采样，保留 skus | 统一归到目标子体、总体缺陷率 |
+| keyword_asin_list 默认 `LAST_30_DAYS` | 近 30 天搜索曝光收录词 | 昨日流量 |
+| trafficShare | 估计曝光份额 | 点击率、转化率、订单份额 |
+| searchesRank | ABA 周搜索频率排名，返回里没有是哪一周 | 整份流量数据的周期 |
+| matchedAsins[].rank | 目标 ASIN 的自然排名，源不给观测时间 | 把采集时间当成排名时间 |
+| matchedAsins[].adRank / adRankTime | 广告排名及其观测时间 | 本次采集时间 |
+| asin_review_list | 父体评论采样，保留 skus | 统一归到目标子体、总体缺陷率 |
 
-评论日历日期按源平台日期时区解析（本适配器 `collection.source_calendar_timezone: Asia/Shanghai`），同时保存原始 epoch 和 UTC 时刻；不能直接截 UTC 日期造成少一天。若平台更改日期编码，先核对再调整配置。
+评论 `date` 是 ISO 时间（如 `2026-10-16T00:00:00.000Z`），日期部分就是评论的日历日，直接取用，不做时区换算；`dateOriginal` 是页面原文，可用来核对。以前存下的毫秒时间戳仍按 `collection.source_calendar_timezone: Asia/Shanghai` 换算，不能直接截 UTC 日期造成少一天。若平台再改日期编码，先核对再调整配置。
 
-依据：[查竞品](https://open.sellersprite.com/api/1)、[关键词反查](https://open.sellersprite.com/api/14)。字段改变时重新核对官方说明。
+依据：各工具自带的入参和返回说明。字段改变时重新核对。
 
 ## 原始输入包
 
 JSON 顶层含 `schema_version:2, source, marketplace, asin, collection_mode, calls`。
-每个 call 原样保存 `{tool,args,retrieved_at,result}`，result 为 MCP 响应。
+每个 call 原样保存 `{tool,args,retrieved_at,result}`，result 为 MCP 响应，数据块和 billing 块都留着。
+`run_monitor.py` 目前只认旧版的返回格式，还不能直接读新版返回。
 必需 call 名称：`detail`、`lookup_exact`、`reviews`；关键词各页 `traffic_page1` 等；已设对照需 `peer_lookup`。失败尝试另命名保留，不混入有效分页。
 所有文件保存在任务 snapshots，不进入技能仓库。源数据更新时间缺失要写 null，不以抓取时间代替。
 
