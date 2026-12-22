@@ -485,6 +485,40 @@ class SameDateRerunTests(unittest.TestCase):
             self.assertTrue(text.startswith("我写在前面的话\n") and text.endswith("\n我紧跟着写的话\n"))
         self.assertTrue(json.loads(self.periods[2].read_text())["traffic"]["complete"])
 
+    def test_complete_rerun_keeps_a_list_written_right_under_the_report(self):
+        action = {"id": "act-1", "status": "proposed", "owner": "me", "trigger": "t", "action": "第一行\n第二行", "baseline": "b",
+                  "metric": "m", "acceptance": "a", "review_on": "2027-03-01"}
+        (self.root / "assessment.json").write_text(json.dumps({"headline": "test", "actions": [action]}))
+        self.publish("part", self.PAGES[:1])
+        for path in self.periods[:2]:
+            path.write_text(path.read_text() + "- 我补一条：周三谈价\n")
+        self.publish("full", self.PAGES)
+        for path in self.periods[:2]:
+            text = path.read_text()
+            self.assertIn("关键词采集：3 / 3（完整）", text)
+            self.assertEqual(text.count("- act-1 / proposed：第一行 第二行；验收：a；结果：未验证。"), 1)
+            self.assertEqual(text.count("第二行"), 1)  # Nothing of the replaced report is left behind.
+            self.assertTrue(text.endswith("\n- 我补一条：周三谈价\n"))
+
+    def test_reports_say_when_the_data_was_really_retrieved(self):
+        said = "数据实际是 2026-12-01 取的（按 Asia/Shanghai）"
+        _, report = self.publish("late", self.PAGES)  # The canned responses are from 2026-12-01.
+        for text in (report, *(path.read_text() for path in self.periods[:2])):
+            self.assertEqual(text.count(said), 1)
+        self.assertNotIn("数据实际是", self.publish("same-day", self.PAGES, "2026-12-01")[1])
+
+    def test_missing_numbers_are_unknown_not_a_crash(self):
+        self.publish("day-1", self.PAGES, "2027-02-02")
+        cfg = json.loads((self.root / "tasks/test.yaml").read_text())
+        cfg["comparison"] = {"peers": [{"asin": "PEER", "parent_asin": "PEERPARENT", "role": "direct", "reason": "r"}]}
+        (self.root / "tasks/test.yaml").write_text(json.dumps(cfg))
+        _, report = self.publish("day-2", self.PAGES, "2027-02-03", price=None)  # Out of stock: no price.
+        self.assertIn("| 子体价格 | 未知 | TESTASIN01 |", report)
+        self.assertIn("| PEER | direct | 未知 | 50 | r |", report)
+        self.assertNotIn("None", report)
+        # The next price is compared with the last day that had one.
+        self.assertIn("价格比 2027-02-02 从 $10.00 变到 $15.00", self.publish("day-3", self.PAGES, "2027-02-04", 15)[1])
+
     def test_worse_rerun_never_touches_a_written_period_report(self):
         for good in (self.PAGES, self.PAGES[:1]):
             with self.subTest(pages=len(good)):

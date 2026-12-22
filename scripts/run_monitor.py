@@ -6,8 +6,9 @@ import fcntl
 import json
 import statistics
 import re
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from monitor_core import build_snapshot, digest, keyword_diff, load_config, read_json, write_atomic, write_json
 from update_memory import update
@@ -47,12 +48,14 @@ def assess_alerts(snapshot, history, config):
         result.update(status="evaluated", baseline_median=median, relative_change=ratio,
                       candidate=candidate, keyword_alert=bool(candidate and persistent and independent),
                       should_notify=bool(candidate and persistent and independent))
-    daily_history = [x for x in history if x.get("schema_version") == 2 and x["date"] < snapshot["date"]
-                     and x["product"]["parent_asin"] == snapshot["product"]["parent_asin"]]
-    if daily_history:
-        latest = max(daily_history, key=lambda x: (x["date"], x["collected_at"]))
-        price, old_price = snapshot["product"]["price_child"], latest["product"].get("price_child")
-        price_change = abs(price / old_price - 1) if old_price else 0
+    # Out of stock there is no price: nothing to compare that day, and it is not what later days compare with.
+    priced = [x for x in history if x.get("schema_version") == 2 and x["date"] < snapshot["date"]
+              and x["product"]["parent_asin"] == snapshot["product"]["parent_asin"] and x["product"].get("price_child")]
+    price = snapshot["product"]["price_child"] if priced else None
+    if price is not None:
+        latest = max(priced, key=lambda x: (x["date"], x["collected_at"]))
+        old_price = latest["product"]["price_child"]
+        price_change = abs(price / old_price - 1)
         if price_change:
             result["price_change"] = {"since": latest["date"], "from": old_price, "to": price}
         result["price_alert"] = price_change >= policy.get("price_change_ratio", .05)
@@ -68,10 +71,10 @@ def with_report(text, marker, body, complete=False):
     """
     if marker not in text:
         return text.rstrip() + f"\n\n{marker}\n{body.rstrip()}\n"
-    # A period report ends with one line and its action list under the last heading. What follows is not ours.
+    # A period report ends with one line and its own action lines under the last heading. What follows is not ours.
     last = "监控效用" if "monthly" in marker else "策略与结果"
     old = complete and re.search(re.escape(marker) + r"\n### .*?\n关键词(?:完整)?采集：(\S+) / (\S+?)(?:（(完整|不完整)）)?；"
-                                 r".*?\n#### " + last + r"\n\n[^\n]+(?:\n- [^\n]*)*", text, re.S)
+                                 r".*?\n#### " + last + r"\n\n[^\n]+(?:\n- [^\n]* / [a-z_]+：[^\n]*；结果：[^\n]*)*", text, re.S)
     if not old or "\n<!-- " in old.group():
         return None
     done, total, tag = old.groups()
@@ -133,6 +136,25 @@ def record_actions(path, actions, run_date):
     return list(latest.values())
 
 
+def shown(value, form="{}"):
+    return "未知" if value is None else form.format(value)
+
+
+def one_line(text):
+    return re.sub(r"\s*\n\s*", " ", str(text).strip())
+
+
+def late_note(snapshot, config):
+    """When the data was really retrieved, if that is not the day the report is for."""
+    zone = config.get("collection", {}).get("source_calendar_timezone", "Asia/Shanghai")
+    try:
+        moment = datetime.fromisoformat(snapshot["collected_at"].replace("Z", "+00:00"))
+        day = str((moment.astimezone(ZoneInfo(zone)) if moment.tzinfo else moment).date())
+    except (AttributeError, KeyError, ValueError):  # An unreadable time or zone only costs the note.
+        return ""
+    return "" if day == snapshot["date"] else f"数据实际是 {day} 取的（按 {zone}）"
+
+
 def daily_report(snapshot, snapshot_path):
     p, traffic = snapshot["product"], snapshot["traffic"]
     findings = snapshot.get("findings", [])
@@ -143,12 +165,13 @@ def daily_report(snapshot, snapshot_path):
              f"对比基线：{baseline.get('date') or '首次建档'}；数据源：sellersprite-mcp；站点：{snapshot['marketplace']}。",
              "本次是采集时点快照；关键词默认近 30 天，ABA 周排名日期另存；月销量估计属于父体。", "",
              "| 指标 | 本次 | 口径 |", "| --- | --- | --- |",
-             f"| 子体价格 | ${p['price_child']:.2f} | {p['asin']} |",
-             f"| 父体月销量估计 | {p['monthly_units_parent_estimate']} | {p['parent_asin']}；非真实订单 |",
-             f"| 子体近 30 日销量源值 | {p['child_units_30d_source_value']} | amzUnit；保留平台估计/档位局限 |",
-             f"| BSR | detail {p['bsr_detail']} / lookup {p['bsr_lookup']} | 不合并不同工具观测 |",
+             f"| 子体价格 | {shown(p['price_child'], '${:.2f}')} | {p['asin']} |",
+             f"| 父体月销量估计 | {shown(p['monthly_units_parent_estimate'])} | {p['parent_asin']}；非真实订单 |",
+             f"| 子体近 30 日销量源值 | {shown(p['child_units_30d_source_value'])} | amzUnit；保留平台估计/档位局限 |",
+             f"| BSR | detail {shown(p['bsr_detail'])} / lookup {shown(p['bsr_lookup'])} | 不合并不同工具观测 |",
              f"| 关键词 | {traffic['retrieved_count']} / {total} | 完整：{'是' if traffic['complete'] else '否'}；零与缺失分开 |",
-             f"| 评论采样 | {snapshot['reviews']['sample_size']} / {snapshot['reviews']['total']} | 最新 {snapshot['reviews']['latest_date']} |",
+             f"| 评论采样 | {snapshot['reviews']['sample_size']} / {shown(snapshot['reviews']['total'])} | "
+             f"最新 {shown(snapshot['reviews']['latest_date'])} |",
              "", "#### 变化、证据和决策", ""]
     for correction in snapshot.get("corrections", []):
         lines.append(f"- 校验修正：{correction}")
@@ -168,8 +191,8 @@ def daily_report(snapshot, snapshot_path):
     lines.extend(["", "#### 对照组", "", "| ASIN | 角色 | 子体价格 | 父体月销估计 | 选择依据 |",
                   "| --- | --- | --- | --- | --- |"])
     for peer in snapshot["peers"]:
-        lines.append(f"| {peer['asin']} | {peer['role']} | ${peer['price_child']:.2f} | "
-                     f"{peer['monthly_units_parent_estimate']} | {peer['selection_reason']} |")
+        lines.append(f"| {peer['asin']} | {peer['role']} | {shown(peer['price_child'], '${:.2f}')} | "
+                     f"{shown(peer['monthly_units_parent_estimate'])} | {peer['selection_reason']} |")
     relative = snapshot['peer_trend'].get('relative_change_pp')
     relative_label = "暂无可比基线" if relative is None else f"{relative} 个百分点"
     lines.extend(["", f"相对变化：{relative_label}；"
@@ -177,8 +200,8 @@ def daily_report(snapshot, snapshot_path):
                   "#### 行动清单", "", "| 动作 / 状态 | 负责人 | 指标与验收 | 复盘日 |",
                   "| --- | --- | --- | --- |"])
     for action in snapshot["actions"]:
-        lines.append(f"| {action['action']} / {action['status']} | {action['owner']} | "
-                     f"{action['metric']}；{action['acceptance']} | {action['review_on']} |")
+        lines.append(one_line(f"| {action['action']} / {action['status']} | {action['owner']} | "
+                              f"{action['metric']}；{action['acceptance']} | {action['review_on']} |"))
     alerts = snapshot["alerts"]
     compared = (f"可比基线 {alerts['baseline_days_observed']} 天" if traffic["window"]
                 else "关键词当天没和历史比（一页都没取到）")
@@ -208,10 +231,12 @@ def periodic_report(workspace, config, snapshot, cadence):
     state = read_json(workspace / config["memory"]["hypotheses_doc"])
     relative = snapshot["peer_trend"].get("relative_change_pp")
     relative_label = "暂无可比基线" if relative is None else f"{relative} 个百分点"
+    late = late_note(snapshot, config)
     traffic = snapshot["traffic"]
     total = "未知" if traffic["total"] is None else traffic["total"]
     lines = [f"### {start} 至 {today} / {cadence}", "",
-             f"v2 有效观测覆盖 {len(dates)} / {(today - start).days + 1} 个自然日。缺失日期不补造。",
+             f"v2 有效观测覆盖 {len(dates)} / {(today - start).days + 1} 个自然日。缺失日期不补造。"
+             + (f"{today} 这天的{late}。" if late else ""),
              "", "#### 主线变化", "", snapshot["headline"],
              f"关键词采集：{traffic['retrieved_count']} / {total}（{'完整' if traffic['complete'] else '不完整'}）；"
              f"相对直接对照变化：{relative_label}。",
@@ -222,8 +247,8 @@ def periodic_report(workspace, config, snapshot, cadence):
     lines.extend(["", "#### 盈利模型雷达", "", "流量成本、转化率、供应链和资金：均缺直接证据，score=null。",
                   "", "#### 策略与结果", "", "最多复盘三个在途动作；提案不等于执行，不凭竞品估计宣称我方收益。"])
     for action in snapshot["actions"][:3]:
-        lines.append(f"- {action['id']} / {action['status']}：{action['action']}；验收：{action['acceptance']}；"
-                     f"结果：{action.get('outcome') or '未验证'}。")
+        lines.append(one_line(f"- {action['id']} / {action['status']}：{action['action']}；验收：{action['acceptance']}；"
+                              f"结果：{action.get('outcome') or '未验证'}。"))
     if cadence == "monthly":
         lines.extend(["", "#### 监控效用", "",
                       "预警命中率、提前量、误报率、节省时间及利润增量均需已登记预测和已测结果；没有记录时为未知。"])
@@ -271,6 +296,8 @@ def run(args):
             return {"status": "already_published", **manifest}
         if path.exists() and read_json(path).get("input_hash") != input_hash:
             raise ValueError("Refusing to overwrite an existing snapshot")
+        if late_note(snapshot, config):
+            snapshot["quality"]["warnings"].append(late_note(snapshot, config))
         periodic, held = [], []
         if not snapshot["traffic"]["window"]:
             # Without any keyword page a period report waits for a rerun of the same date, unless one is written.
