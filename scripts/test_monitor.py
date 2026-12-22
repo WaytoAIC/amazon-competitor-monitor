@@ -1,6 +1,7 @@
 import copy
 import io
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -512,6 +513,19 @@ class SameDateRerunTests(unittest.TestCase):
             line = next(x for x in report.splitlines() if x.startswith("- 告警："))
             self.assertIn(said, line) if said else self.assertNotIn("价格", line)
             self.assertEqual("关键词当天没和历史比" in line, not pages)  # The price was compared all the same.
+
+    def test_later_days_remind_of_a_period_report_never_written(self):
+        def reminders(run_id, day):
+            return re.findall(r"[-0-9]+ 的[周月报、]+还没写，用原日期补跑", self.publish(run_id, self.PAGES, day)[1])
+        self.publish("empty", [])
+        for day in ("2027-02-02", "2027-02-07"):
+            self.assertEqual(reminders(day, day), ["2027-02-01 的周报、月报还没写，用原日期补跑"])
+        self.assertEqual(self.publish("rerun", self.PAGES)[0]["periodic"], ["weekly", "monthly"])
+        self.assertEqual(reminders("after-rerun", "2027-02-07"), [])
+        # Nobody ran on Monday the 8th at all.
+        self.assertEqual(reminders("day-10", "2027-02-10"), ["2027-02-08 的周报还没写，用原日期补跑"])
+        self.setUp()  # A task that only began on Tuesday owes nothing for the day before.
+        self.assertEqual(reminders("began", "2027-02-02") + reminders("next", "2027-02-03"), [])
 
     def card(self, *options):
         """Run the card script; returns the card and what it said on screen."""

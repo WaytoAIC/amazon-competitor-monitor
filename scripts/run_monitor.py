@@ -89,6 +89,16 @@ def append_once(path, marker, body):
     return True
 
 
+def reports_due(config, day):
+    """The period reports a run on this day owes."""
+    due = []
+    if "weekly" in config.get("cadences", []) and day.weekday() == config.get("reporting", {}).get("weekly_weekday", 0):
+        due.append("weekly")
+    if day.day == config.get("reporting", {}).get("monthly_day", 1):
+        due.append("monthly")
+    return due
+
+
 def period_marker(cadence, day):
     return f"<!-- weekly:{day} -->" if cadence == "weekly" else f"<!-- monthly:{day[:7]} -->"
 
@@ -246,11 +256,8 @@ def run(args):
         snapshot["keyword_baseline_date"] = last_complete["date"]
     snapshot["alerts"] = assess_alerts(snapshot, history, config)
     today = date.fromisoformat(args.date)
-    due = []
-    if "weekly" in config.get("cadences", []) and today.weekday() == config.get("reporting", {}).get("weekly_weekday", 0):
-        due.append("weekly")
-    if today.day == config.get("reporting", {}).get("monthly_day", 1):
-        due.append("monthly")
+    due = reports_due(config, today)
+    names = {"weekly": "周报", "monthly": "月报"}
     path = directory / f"{args.run_id}.daily.json"
     manifest_path = directory / f"{args.run_id}.manifest.json"
     input_hash = digest({"bundle": bundle, "assessment": assessment, "config": config,
@@ -269,8 +276,14 @@ def run(args):
             # Without any keyword page a period report waits for a rerun of the same date, unless one is written.
             due, held = [], [x for x in due if not period_written(workspace, config, x, args.date)]
         if held:
-            names = "、".join({"weekly": "周报", "monthly": "月报"}[x] for x in held)
-            snapshot["quality"]["warnings"].append(f"一页关键词都没取到，{names}先不写，同一日期补跑成功后再写")
+            snapshot["quality"]["warnings"].append(
+                f"一页关键词都没取到，{'、'.join(names[x] for x in held)}先不写，同一日期补跑成功后再写")
+        began = min((x["date"] for x in history if x.get("schema_version") == 2), default=args.date)
+        for day in (today - timedelta(days=back) for back in range(6, 0, -1)):
+            missing = [x for x in reports_due(config, day) if not period_written(workspace, config, x, str(day))]
+            if missing and str(day) >= began:
+                snapshot["quality"]["warnings"].append(
+                    f"{day} 的{'、'.join(names[x] for x in missing)}还没写，用原日期补跑")
         actions = record_actions(workspace / config["memory"]["action_ledger"],
                                  assessment.get("actions", []), args.date)
         snapshot["actions"] = actions
