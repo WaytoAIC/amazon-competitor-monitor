@@ -97,6 +97,7 @@ def daily_report(snapshot, snapshot_path):
     p, traffic = snapshot["product"], snapshot["traffic"]
     findings = snapshot.get("findings", [])
     baseline = snapshot["baseline"]
+    total = "未知" if traffic["total"] is None else traffic["total"]
     lines = [f"### {snapshot['date']} / {snapshot['run_id']}", "",
              f"**结论：{snapshot['headline']}**", "",
              f"对比基线：{baseline.get('date') or '首次建档'}；数据源：sellersprite-mcp；站点：{snapshot['marketplace']}。",
@@ -106,7 +107,7 @@ def daily_report(snapshot, snapshot_path):
              f"| 父体月销量估计 | {p['monthly_units_parent_estimate']} | {p['parent_asin']}；非真实订单 |",
              f"| 子体近 30 日销量源值 | {p['child_units_30d_source_value']} | amzUnit；保留平台估计/档位局限 |",
              f"| BSR | detail {p['bsr_detail']} / lookup {p['bsr_lookup']} | 不合并不同工具观测 |",
-             f"| 关键词 | {traffic['retrieved_count']} / {traffic['total']} | 完整：{'是' if traffic['complete'] else '否'}；零与缺失分开 |",
+             f"| 关键词 | {traffic['retrieved_count']} / {total} | 完整：{'是' if traffic['complete'] else '否'}；零与缺失分开 |",
              f"| 评论采样 | {snapshot['reviews']['sample_size']} / {snapshot['reviews']['total']} | 最新 {snapshot['reviews']['latest_date']} |",
              "", "#### 变化、证据和决策", ""]
     for correction in snapshot.get("corrections", []):

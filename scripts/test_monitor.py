@@ -352,6 +352,15 @@ class EvidenceTests(unittest.TestCase):
             monday = run(args)
             self.assertEqual(monday["periodic"], ["weekly"])
             self.assertEqual((root / "docs/weekly.md").read_text().count("<!-- weekly:"), 1)
+            # A day without a single keyword page still publishes: unknown, not zero and not a crash.
+            del bundle["calls"]["traffic_page1"]
+            (root / "raw.json").write_text(json.dumps(bundle))
+            args.date, args.run_id = "2026-11-03", "2026-11-03-test"
+            empty = run(args)
+            self.assertEqual(empty["status"], "published")
+            data = json.loads(Path(empty["snapshot"]).read_text())
+            self.assertEqual(data["alerts"]["status"], "partial_data")
+            self.assertIn("| 关键词 | 0 / 未知 |", (root / "docs/daily.md").read_text())
 
 
 if __name__ == "__main__":

@@ -299,7 +299,7 @@ def evidence_html(snapshot, args, out_name):
     metrics = "".join([
         metric_card("子体价格", f"${p['price_child']:.2f}", p["asin"]),
         metric_card("父体月销量估计", p["monthly_units_parent_estimate"], "非子体真实订单"),
-        metric_card("关键词采集", f"{traffic['retrieved_count']} / {traffic['total']}", "完整" if traffic["complete"] else "局部采样"),
+        metric_card("关键词采集", f"{traffic['retrieved_count']} / {'未知' if traffic['total'] is None else traffic['total']}", "完整" if traffic["complete"] else "局部采样"),
         metric_card("新评论事件", len(snapshot["reviews"]["new_since_baseline"]), "按日期、内容和变体去重"),
     ])
     words = "".join(f"<tr><td>{e(w['keyword'])}</td><td>{e(w['natural_rank'])}</td><td>{pct(w['exposure_share'])}</td></tr>"

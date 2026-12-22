@@ -134,8 +134,9 @@ def same_category(row, target):
 
 def normalize_keywords(calls, asin, marketplace):
     if not calls:
-        return {"complete": False, "total": None, "retrieved_count": 0, "items": [],
-                "errors": ["No keyword pages"]}
+        return {"complete": False, "total": None, "retrieved_count": 0, "query_month": None, "window": None,
+                "share_basis": "estimated_exposure_not_clicks_or_orders", "fingerprint": None,
+                "errors": ["No keyword pages"], "items": []}
     rows, totals, pages, sizes, signatures = [], set(), [], set(), set()
     months, analyzed = [], True
     for call in calls:

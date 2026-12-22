@@ -20,6 +20,10 @@ The format is intentionally simple and optimized for release notes and repositor
 - 两处接口变化没有替代：「指定 ASIN + 指定词」单独查排名要手动；自然排名不再带观测时间，只作描述性观察，不计入假设确认。
 - `run_monitor.py` 能直接读新版返回，快照和报告的字段不变；以前存下的旧格式输入包照常能读。
 
+### Fixed
+
+- 当天一页关键词都没取到时，`run_monitor.py` 会报 `KeyError: 'window'`，当天日报出不来。现在照常出，关键词总数写「未知」，状态记为 `partial_data`。
+
 ### Added
 
 - Added report-card generation rules for converting monitor daily and weekly outputs into compact HTML + PNG presentation cards
