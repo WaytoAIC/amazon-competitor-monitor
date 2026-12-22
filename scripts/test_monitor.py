@@ -526,6 +526,17 @@ class SameDateRerunTests(unittest.TestCase):
             self.assertTrue(text.endswith(mine + "\n"))
         self.assertIn(note + mine, weekly.read_text())  # The note stays, below the new action lines.
 
+    def test_complete_rerun_leaves_later_reports_and_sections_alone(self):
+        self.assess(("act-1", "换主图"), ("act-2", "调价"))
+        self.publish("part", self.PAGES[:1])
+        weekly = self.periods[0]
+        weekly.write_text(weekly.read_text() + "\n#### 我的小结\n\n下周继续\n")
+        self.publish("next", self.PAGES, "2027-02-08")  # The next week's report carries the very same action lines.
+        later = weekly.read_text()[weekly.read_text().index("\n#### 我的小结"):]
+        self.publish("full", self.PAGES)
+        self.assertNotIn("不完整", weekly.read_text())
+        self.assertTrue(weekly.read_text().endswith(later))
+
     def test_complete_rerun_removes_action_lines_an_earlier_version_split(self):
         self.assess(("act-1", "第一行\n第二行"))
         self.publish("part", self.PAGES[:1])
@@ -555,6 +566,12 @@ class SameDateRerunTests(unittest.TestCase):
         self.assess(("act-1", "第一行\u2028第二行"))
         self.publish("day-1", self.PAGES, "2027-02-02")
         self.assertIn("第一行", self.publish("day-2", self.PAGES, "2027-02-03")[1])
+
+    def test_events_with_unusual_line_breaks_can_be_read_back(self):
+        (self.root / "assessment.json").write_text(json.dumps({
+            "headline": "test", "events": [{**event("2027-02-02"), "summary": "第一行\u2028第二行"}]}))
+        self.publish("day-1", self.PAGES, "2027-02-02")
+        self.publish("day-2", self.PAGES, "2027-02-03")
 
     def test_reports_say_when_the_data_was_really_retrieved(self):
         said = "数据实际是 2026-12-01 取的（按 Asia/Shanghai）"
