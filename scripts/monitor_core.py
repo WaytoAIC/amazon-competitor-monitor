@@ -154,7 +154,8 @@ def normalize_keywords(calls, asin, marketplace):
     rows, totals, pages, sizes, signatures = [], set(), [], set(), set()
     months, analyzed = [], True
     for call in calls:
-        with reading(call.get("name", "call")):
+        name = call.get("name", "call")
+        with reading(name):
             data = payload(call)
             query = keyword_query(call, data)
             if query["asin"] != asin or query["marketplace"] != marketplace:
@@ -169,15 +170,16 @@ def normalize_keywords(calls, asin, marketplace):
         totals.add(data["total"])
         pages.append(query.get("page", 1))
         sizes.add(query["size"])
-        rows.extend(data["items"])
+        rows.extend((name, row) for row in data["items"])
         analyzed = analyzed and data.get("analyzed") is not False
     unique = {}
     duplicates = []
-    for row in rows:
-        key = row["keyword"].strip().casefold()
+    for name, row in rows:
+        with reading(name):
+            key = row["keyword"].strip().casefold()
         if key in unique:
             duplicates.append(key)
-        unique[key] = row
+        unique[key] = name, row
     errors = []
     if len(totals) != 1 or len(signatures) != 1 or len(sizes) != 1:
         errors.append("Pagination query or total changed")
@@ -192,19 +194,20 @@ def normalize_keywords(calls, asin, marketplace):
         errors.append("Source has not analyzed this ASIN; an empty set is unknown, not zero")
         total = total or None
     items = []
-    for key, row in unique.items():
-        natural = row.get("rankPosition") or {}
-        ad = row.get("adPosition") or {}
-        share = row.get("trafficPercentage")
-        if share is not None and not 0 <= share <= 1:
-            raise ValueError("Invalid exposure share")
-        items.append({"keyword": row["keyword"], "key": key, "exposure_share": share,
-                      "natural_rank": natural.get("position"), "ad_rank": ad.get("position"),
-                      "natural_observed_at": timestamp(natural.get("updatedTime")),
-                      "ad_observed_at": timestamp(ad.get("updatedTime")),
-                      "source_updated_at": timestamp(row.get("updatedTime")),
-                      "aba_week_start": timestamp(row.get("searchesRankTimeFrom")),
-                      "aba_week_end": timestamp(row.get("searchesRankTimeTo"))})
+    for key, (name, row) in unique.items():
+        with reading(name):
+            natural = row.get("rankPosition") or {}
+            ad = row.get("adPosition") or {}
+            share = row.get("trafficPercentage")
+            if share is not None and not 0 <= share <= 1:
+                raise ValueError("Invalid exposure share")
+            items.append({"keyword": row["keyword"], "key": key, "exposure_share": share,
+                          "natural_rank": natural.get("position"), "ad_rank": ad.get("position"),
+                          "natural_observed_at": timestamp(natural.get("updatedTime")),
+                          "ad_observed_at": timestamp(ad.get("updatedTime")),
+                          "source_updated_at": timestamp(row.get("updatedTime")),
+                          "aba_week_start": timestamp(row.get("searchesRankTimeFrom")),
+                          "aba_week_end": timestamp(row.get("searchesRankTimeTo"))})
     items.sort(key=lambda x: (-(x["exposure_share"] or 0), x["key"]))
     return {"complete": not errors, "total": total, "retrieved_count": len(items),
             "query_month": months[0],
@@ -323,8 +326,8 @@ def build_snapshot(bundle, config, run_id, run_date, baseline=None):
             data = payload(call)
             if not isinstance(data.get("items"), list):
                 raise ValueError("Fixed keyword response lacks items")
-        key = query["keyword"].strip().casefold()
-        matches = [x for x in data["items"] if x["keyword"].strip().casefold() == key]
+            key = query["keyword"].strip().casefold()
+            matches = [x for x in data["items"] if x["keyword"].strip().casefold() == key]
         if len(matches) == 1:
             row = matches[0]
             by_key[key] = {"natural_rank": (row.get("rankPosition") or {}).get("position"),

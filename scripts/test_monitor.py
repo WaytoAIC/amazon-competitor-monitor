@@ -304,6 +304,10 @@ class EvidenceTests(unittest.TestCase):
                     self.assertIn("retry it", message)
                     # A run cannot do without the other four, so renaming them only leads to the next error.
                     self.assertEqual(f"failed_{name}" in message, name == "traffic_page1", message)
+        first = {**page(1, 3, [{"keyword": "a"}, {"keyword": "b"}]), "name": "traffic_page1"}
+        for item in ({"keyword": "c", "trafficPercentage": 2}, {"trafficPercentage": .5}):
+            with self.assertRaisesRegex(ValueError, "^traffic_page2: .+; retry it, or rename"):
+                normalize_keywords([first, {**page(2, 3, [item]), "name": "traffic_page2"}], "TESTASIN01", "US")
         for name in ("detail", "lookup_exact", "reviews", "peer_lookup"):
             calls = {("failed_" * (key == name)) + key: call for key, call in bundle["calls"].items()}
             with self.assertRaisesRegex(ValueError, f"^{name}: "):
