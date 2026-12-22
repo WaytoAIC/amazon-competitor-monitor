@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 The format is intentionally simple and optimized for release notes and repository readers.
 
-## [Unreleased]
+## [v1.2.0] - 2026-12-22
 
 ### Evidence Workflow v2 - 2026-10-16
 

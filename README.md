@@ -67,17 +67,17 @@
 
 ```bash
 # Codex
-curl -fsSL https://raw.githubusercontent.com/WaytoAIC/amazon-competitor-monitor/v1.1.1/install.sh | bash -s -- --target codex --ref v1.1.1
+curl -fsSL https://raw.githubusercontent.com/WaytoAIC/amazon-competitor-monitor/v1.2.0/install.sh | bash -s -- --target codex --ref v1.2.0
 ```
 
 ```bash
 # OpenClaw
-curl -fsSL https://raw.githubusercontent.com/WaytoAIC/amazon-competitor-monitor/v1.1.1/install.sh | bash -s -- --target openclaw --ref v1.1.1
+curl -fsSL https://raw.githubusercontent.com/WaytoAIC/amazon-competitor-monitor/v1.2.0/install.sh | bash -s -- --target openclaw --ref v1.2.0
 ```
 
 ```bash
 # Install into a custom skills directory
-curl -fsSL https://raw.githubusercontent.com/WaytoAIC/amazon-competitor-monitor/v1.1.1/install.sh | bash -s -- --dest "$(pwd)/skills" --ref v1.1.1
+curl -fsSL https://raw.githubusercontent.com/WaytoAIC/amazon-competitor-monitor/v1.2.0/install.sh | bash -s -- --dest "$(pwd)/skills" --ref v1.2.0
 ```
 
 安装后重启 Codex / OpenClaw。

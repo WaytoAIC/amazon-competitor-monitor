@@ -1,7 +1,7 @@
 # Amazon 竞品监控 Skill 说明与使用 SOP
 
 适用项目：[WaytoAIC/amazon-competitor-monitor](https://github.com/WaytoAIC/amazon-competitor-monitor)
-适用版本：`v1.1.1`
+适用版本：`v1.2.0`
 本 SOP 适合给运营、广告、选品和 Listing 团队使用，用来建立和维护 Amazon 竞品长期监控任务。
 
 ---
@@ -96,7 +96,7 @@
 ### 5.1 安装到 Codex
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/WaytoAIC/amazon-competitor-monitor/v1.1.1/install.sh | bash -s -- --target codex --ref v1.1.1
+curl -fsSL https://raw.githubusercontent.com/WaytoAIC/amazon-competitor-monitor/v1.2.0/install.sh | bash -s -- --target codex --ref v1.2.0
 ```
 
 安装后重启 Codex。
@@ -104,7 +104,7 @@ curl -fsSL https://raw.githubusercontent.com/WaytoAIC/amazon-competitor-monitor/
 ### 5.2 安装到 OpenClaw
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/WaytoAIC/amazon-competitor-monitor/v1.1.1/install.sh | bash -s -- --target openclaw --ref v1.1.1
+curl -fsSL https://raw.githubusercontent.com/WaytoAIC/amazon-competitor-monitor/v1.2.0/install.sh | bash -s -- --target openclaw --ref v1.2.0
 ```
 
 安装后重启 OpenClaw。
@@ -112,7 +112,7 @@ curl -fsSL https://raw.githubusercontent.com/WaytoAIC/amazon-competitor-monitor/
 ### 5.3 安装到自定义目录
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/WaytoAIC/amazon-competitor-monitor/v1.1.1/install.sh | bash -s -- --dest "$(pwd)/skills" --ref v1.1.1
+curl -fsSL https://raw.githubusercontent.com/WaytoAIC/amazon-competitor-monitor/v1.2.0/install.sh | bash -s -- --dest "$(pwd)/skills" --ref v1.2.0
 ```
 
 ### 5.4 验证是否安装成功
