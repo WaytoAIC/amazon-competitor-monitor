@@ -18,6 +18,7 @@ The format is intentionally simple and optimized for release notes and repositor
 
 - 卖家精灵换新版接口：`sellersprite-mcp` 要接 `https://mcp.sellersprite.com/v2/mcp`（旧版已于 2026-12-08 停用），四种监控类型的工具名、参数和字段说明全部更新。
 - 两处接口变化没有替代：「指定 ASIN + 指定词」单独查排名要手动；自然排名不再带观测时间，只作描述性观察，不计入假设确认。
+- `run_monitor.py` 能直接读新版返回，快照和报告的字段不变；以前存下的旧格式输入包照常能读。
 
 ### Added
 

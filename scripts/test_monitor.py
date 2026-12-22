@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 from types import SimpleNamespace
 
-from monitor_core import exact_item, keyword_diff, normalize_keywords, review_record
+from monitor_core import build_snapshot, exact_item, keyword_diff, normalize_keywords, payload, review_record
 from update_memory import evaluate, merge_event, migrate, update, validate_event
 from run_monitor import append_once, assess_alerts, record_actions, run
 from generate_report_card import score_row
@@ -26,6 +26,50 @@ def page(number, total, items, size=2):
     return {"args": {"request": {"asin": "TESTASIN01", "marketplace": "US", "page": number, "size": size}},
             "result": {"content": [{"type": "text", "text": json.dumps({"code": "OK", "data": {
                 "total": total, "items": items}})}]}}
+
+
+def current(tool, args, body):
+    """A response of the current interface: a bare data block, then a billing block."""
+    return {"tool": "mcp__sellersprite_mcp__" + tool, "args": {"marketplace": "US", **args},
+            "retrieved_at": "2026-12-01T01:00:00Z", "result": {"content": [
+                {"type": "text", "text": json.dumps(body)},
+                {"type": "text", "text": json.dumps({"billing": {"units": 1}})}]}}
+
+
+def current_page(cursor, total, words, analyzed=True, month=None, **args):
+    """words: (keyword, share, natural rank, ad rank)"""
+    return current("keyword_asin_list", {"asins": ["TESTASIN01"], "page": {"cursor": cursor, "size": 2}, **args}, {
+        "items": [{"keyword": word, "trafficShare": share, "matchedAsins": [
+            {"asin": "OTHER", "rank": 99, "adRank": 99},
+            {"asin": "TESTASIN01", "rank": rank, "adRank": ad, "adRankTime": "2026-11-30 08:00:00" if ad else None}]}
+            for word, share, rank, ad in words],
+        "page": {"cursor": cursor, "size": 2, "hasMore": cursor + 2 < total, "truncated": False}, "dataMonth": month,
+        "summary": {"keywordCount": total, "asins": [{"asin": "TESTASIN01", "analyzed": analyzed}]}})
+
+
+def current_bundle():
+    def row(asin, parent, **extra):
+        return {"asin": asin, "parent": parent, "monthlySales": 50, "reviewCount": 7, "fulfillment": "FBA",
+                "nodeIdPath": "1:2", "nodeLabelPath": "A:B", "amzUnitDate": "2026-11-30", "bsr": 9, **extra}
+    detail = {"asin": "TESTASIN01", "parentAsin": None, "marketplace": "US", "price": 10, "coupon": "", "bsr": 9,
+              "variationList": [], "recordUpdatedAt": "2026-11-30 07:00:00", "resultStatus": "success"}
+    return {"source": "sellersprite-mcp", "asin": "TESTASIN01", "marketplace": "US", "calls": {
+        "detail": current("asin_detail", {"asins": ["TESTASIN01"]}, {"items": [detail]}),
+        "lookup_exact": current("asin_list", {"asins": ["TESTASIN01"]}, {"items": [
+            row("WRONG", "WRONG", monthlySales=1), row("TESTASIN01", "TESTASIN01")]}),
+        "peer_lookup": current("asin_list", {"asins": ["PEER"]}, {"items": [row("PEER", "PEERPARENT")]}),
+        "reviews": current("asin_review_list", {"asin": "TESTASIN01"}, {"totalReviewCount": 3, "reviews": [
+            {"reviewId": "US1", "date": "2026-11-29T00:00:00.000Z", "star": 0, "title": "t", "content": "c"}]}),
+        "traffic_page1": current_page(0, 1, [("test", 1, 3, None)])}}
+
+
+def edited(call, change):
+    """Copy a call and change its data block in place."""
+    call = copy.deepcopy(call)
+    body = json.loads(call["result"]["content"][0]["text"])
+    change(body)
+    call["result"]["content"][0]["text"] = json.dumps(body)
+    return call
 
 
 def config():
@@ -174,6 +218,67 @@ class EvidenceTests(unittest.TestCase):
         output = score_row("capital", {})
         self.assertNotIn("3/5", output)
         self.assertNotIn("width:", output)
+
+    def test_current_pages_follow_cursor(self):
+        first = current_page(0, 3, [("a", .5, 4, 2), ("b", 0, None, None)])
+        last = current_page(2, 3, [("c", None, 1, None)])
+        result = normalize_keywords([first, last], "TESTASIN01", "US")
+        self.assertTrue(result["complete"])
+        self.assertEqual((result["window"], result["query_month"]), ("rolling_30_days", None))
+        by_key = {x["key"]: x for x in result["items"]}
+        self.assertEqual((by_key["a"]["natural_rank"], by_key["a"]["ad_rank"]), (4, 2))
+        self.assertEqual(by_key["a"]["ad_observed_at"], "2026-11-30 08:00:00")
+        self.assertIsNone(by_key["a"]["natural_observed_at"])
+        self.assertEqual(by_key["b"]["exposure_share"], 0)
+        self.assertIsNone(by_key["c"]["exposure_share"])
+        self.assertIn("Missing or repeated pages", normalize_keywords([last], "TESTASIN01", "US")["errors"])
+        self.assertFalse(normalize_keywords([first], "TESTASIN01", "US")["complete"])
+
+    def test_current_unanalyzed_asin_is_unknown_not_zero(self):
+        self.assertTrue(normalize_keywords([current_page(0, 0, [])], "TESTASIN01", "US")["complete"])
+        self.assertFalse(normalize_keywords([current_page(0, 0, [], analyzed=False)], "TESTASIN01", "US")["complete"])
+
+    def test_current_month_comes_from_response(self):
+        result = normalize_keywords([current_page(0, 0, [], month="202611", dataRange="MONTH")], "TESTASIN01", "US")
+        self.assertEqual((result["window"], result["query_month"]), ("calendar_month", "202611"))
+
+    def test_current_wider_scope_rejected(self):
+        for args in ({"asins": ["TESTASIN01", "OTHER"]}, {"asins": ["OTHER"]}, {"variationScope": "ALL_VARIATIONS"}):
+            with self.assertRaises(ValueError):
+                normalize_keywords([current_page(0, 0, [], **args)], "TESTASIN01", "US")
+
+    def test_current_error_and_trimmed_responses_rejected(self):
+        page_one = current_page(0, 1, [("a", 1, 1, 1)])
+        for change in (lambda x: x.pop("items"), lambda x: x.pop("summary"),
+                       lambda x: x["items"][0].pop("matchedAsins"),
+                       lambda x: x.update(error={"code": "QUERY_ANCHOR_REQUIRED"})):
+            with self.assertRaises(ValueError):
+                payload(edited(page_one, change))
+
+    def test_current_review_date_is_the_calendar_day(self):
+        result = review_record({"id": "US1", "date": "2026-09-19T00:00:00.000Z"}, "P", "America/New_York")
+        self.assertEqual(result["date"], "2026-09-19")
+        self.assertIsNone(result["source_calendar_timezone"])
+
+    def test_current_bundle_builds_same_snapshot_fields(self):
+        cfg = {**config(), "marketplace": "US", "targets": {"asin": "TESTASIN01"}, "comparison": {"peers": [
+            {"asin": "PEER", "parent_asin": "PEERPARENT", "role": "direct", "reason": "synthetic"}]}}
+        bundle = current_bundle()
+        snapshot = build_snapshot(bundle, cfg, "r", "2026-12-01")
+        product = snapshot["product"]
+        self.assertEqual(product["parent_asin"], "TESTASIN01")  # No variants: the list row names itself as parent.
+        self.assertEqual((product["monthly_units_parent_estimate"], product["ratings_parent"]), (50, 7))
+        self.assertEqual((product["variation_count"], product["bsr_detail"]), (0, 9))
+        self.assertEqual(snapshot["peers"][0]["monthly_units_parent_estimate"], 50)
+        self.assertEqual((snapshot["reviews"]["total"], snapshot["reviews"]["latest_date"]), (3, "2026-11-29"))
+        self.assertIsNone(snapshot["reviews"]["items"][0]["star"])
+        for name, change in (("detail", lambda x: x["items"][0].update(resultStatus="no_data")),
+                             ("lookup_exact", lambda x: x["items"][1].update(parent="CHANGED")),
+                             ("peer_lookup", lambda x: x["items"][0].update(nodeIdPath="1:3")),
+                             ("peer_lookup", lambda x: x["items"][0].update(nodeIdPath=None, nodeLabelPath=None))):
+            calls = {**bundle["calls"], name: edited(bundle["calls"][name], change)}
+            with self.assertRaises(ValueError):
+                build_snapshot({**bundle, "calls": calls}, cfg, "r", "2026-12-01")
 
     def test_publish_marker_idempotent(self):
         with tempfile.TemporaryDirectory() as tmp:

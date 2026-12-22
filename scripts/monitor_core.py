@@ -57,13 +57,65 @@ def payload(call):
     result = call["result"]
     if result.get("isError"):
         raise ValueError("MCP error result")
-    blocks = [x["text"] for x in result.get("content", []) if x.get("type") == "text"]
+    blocks = [json.loads(x["text"]) for x in result.get("content", []) if x.get("type") == "text"]
+    blocks = [x for x in blocks if list(x) != ["billing"]]  # Billing arrives as its own block.
     if len(blocks) != 1:
         raise ValueError("Expected one JSON response")
-    body = json.loads(blocks[0])
+    body = blocks[0]
+    if not {"code", "data", "error"} & set(body):
+        return current_data(call, body)
     if body.get("code") != "OK" or "data" not in body:
-        raise ValueError(f"Source rejected request: {body.get('code')}")
+        raise ValueError(f"Source rejected request: {body.get('code') or body.get('error')}")
     return body["data"]
+
+
+def current_data(call, body):
+    """Put a current SellerSprite response under the field names used below.
+
+    Bundles saved in the earlier {"code": "OK", "data": ...} envelope never reach this.
+    """
+    tool = call["tool"].rsplit("__", 1)[-1]
+    try:
+        if tool == "asin_detail":
+            # A no_data row only marks an ASIN the source could not find.
+            return {"items": [{**x, "parent": x.get("parentAsin") or x["asin"], "bsrRank": x.get("bsr"),
+                               "variations": None if x.get("variationList") is None else len(x["variationList"]),
+                               "updatedTime": x.get("recordUpdatedAt")}
+                              for x in body["items"] if x.get("resultStatus") != "no_data"]}
+        if tool == "asin_list":
+            return {"items": [{**x, "units": x.get("monthlySales"), "ratings": x.get("reviewCount")}
+                              for x in body["items"]]}
+        if tool == "asin_review_list":
+            # The source writes star 0 when it could not parse the rating.
+            return {"items": [{**x, "id": x.get("reviewId"), "star": x.get("star") or None}
+                              for x in body["reviews"]], "total": body.get("totalReviewCount")}
+        if tool == "keyword_asin_list":
+            target = call["args"]["asins"][0]
+            rows = []
+            for x in body["items"]:
+                hit = next((m for m in x["matchedAsins"] or [] if m["asin"] == target), {})
+                rows.append({**x, "trafficPercentage": x.get("trafficShare"),
+                             "rankPosition": {"position": hit.get("rank")},
+                             "adPosition": {"position": hit.get("adRank"), "updatedTime": hit.get("adRankTime")}})
+            analyzed = {x["asin"]: x.get("analyzed") for x in body["summary"].get("asins", [])}
+            return {"items": rows, "total": body["summary"].get("keywordCount"),
+                    "month": body.get("dataMonth"), "analyzed": analyzed.get(target)}
+    except KeyError as error:
+        raise ValueError(f"{tool} lacks {error}; retry without includeFields") from error
+    raise ValueError(f"Unsupported source tool: {tool}")
+
+
+def keyword_query(call, data):
+    """Current calls put arguments at the top level and page by cursor."""
+    args = call["args"]
+    if "request" in args:
+        return args["request"]
+    single = len(args["asins"]) == 1 and args.get("variationScope", "CURRENT") == "CURRENT"
+    window = args.get("page") or {}
+    size = window.get("size", 100)
+    return {**{k: v for k, v in args.items() if k not in {"asins", "includeFields"}},
+            "asin": args["asins"][0] if single else None, "month": data.get("month"),
+            "page": window.get("cursor", 0) // size + 1, "size": size}
 
 
 def exact_item(items, asin):
@@ -73,18 +125,27 @@ def exact_item(items, asin):
     return matches[0]
 
 
+def same_category(row, target):
+    for key in ("nodeIdPath", "nodeLabelPath"):
+        if row.get(key) and target.get(key):
+            return row[key] == target[key]
+    raise ValueError("Category path missing; request nodeIdPath in asin_list")
+
+
 def normalize_keywords(calls, asin, marketplace):
     if not calls:
         return {"complete": False, "total": None, "retrieved_count": 0, "items": [],
                 "errors": ["No keyword pages"]}
     rows, totals, pages, sizes, signatures = [], set(), [], set(), set()
+    months, analyzed = [], True
     for call in calls:
-        query = call["args"]["request"]
+        data = payload(call)
+        query = keyword_query(call, data)
         if query["asin"] != asin or query["marketplace"] != marketplace:
             raise ValueError("Keyword target mismatch")
         signature = {k: v for k, v in query.items() if k not in {"page", "returnFields"}}
         signatures.add(digest(signature))
-        data = payload(call)
+        months.append(query.get("month"))
         if not isinstance(data, dict) or not isinstance(data.get("items"), list):
             raise ValueError("OK response lacks keyword items; retry without returnFields")
         if not isinstance(data.get("total"), int):
@@ -93,6 +154,7 @@ def normalize_keywords(calls, asin, marketplace):
         pages.append(query.get("page", 1))
         sizes.add(query["size"])
         rows.extend(data["items"])
+        analyzed = analyzed and data.get("analyzed") is not False
     unique = {}
     duplicates = []
     for row in rows:
@@ -110,6 +172,8 @@ def normalize_keywords(calls, asin, marketplace):
     total = max(totals)
     if len(unique) != total:
         errors.append("Retrieved keyword count differs from total")
+    if not analyzed:
+        errors.append("Source has not analyzed this ASIN; an empty set is unknown, not zero")
     items = []
     for key, row in unique.items():
         natural = row.get("rankPosition") or {}
@@ -126,8 +190,8 @@ def normalize_keywords(calls, asin, marketplace):
                       "aba_week_end": timestamp(row.get("searchesRankTimeTo"))})
     items.sort(key=lambda x: (-(x["exposure_share"] or 0), x["key"]))
     return {"complete": not errors, "total": total, "retrieved_count": len(items),
-            "query_month": calls[0]["args"]["request"].get("month"),
-            "window": "calendar_month" if calls[0]["args"]["request"].get("month") else "rolling_30_days",
+            "query_month": months[0],
+            "window": "calendar_month" if months[0] else "rolling_30_days",
             "share_basis": "estimated_exposure_not_clicks_or_orders",
             "fingerprint": digest(items), "errors": errors, "items": items}
 
@@ -147,9 +211,15 @@ def review_record(row, parent, calendar_timezone="Asia/Shanghai"):
     # Some responses have no review ID. Identity excludes retrieval time and mutable likes.
     identity = {k: row.get(k) for k in ("author", "date", "title", "content", "skus")}
     identity["parent"] = parent
-    instant = datetime.fromtimestamp(row["date"] / 1000, timezone.utc)
+    if isinstance(row["date"], str):
+        # An ISO date already names the calendar day; converting its zone could move it.
+        instant = datetime.fromisoformat(row["date"].replace("Z", "+00:00"))
+        day, calendar_timezone = row["date"][:10], None
+    else:
+        instant = datetime.fromtimestamp(row["date"] / 1000, timezone.utc)
+        day = instant.astimezone(ZoneInfo(calendar_timezone)).date().isoformat()
     return {"event_id": row.get("id") or digest(identity),
-            "date": instant.astimezone(ZoneInfo(calendar_timezone)).date().isoformat(),
+            "date": day,
             "source_timestamp_utc": instant.isoformat(), "source_calendar_timezone": calendar_timezone,
             "star": row.get("star"), "title": row.get("title"), "content": row.get("content"),
             "skus": row.get("skus", []), "scope": "parent_review_feed_variant_labeled"}
@@ -198,6 +268,9 @@ def build_snapshot(bundle, config, run_id, run_date, baseline=None):
         if not call["tool"].startswith("mcp__sellersprite_mcp__"):
             raise ValueError("Mixed MCP sources")
     detail = payload(calls["detail"])
+    current = "items" in detail
+    if current:
+        detail = exact_item(detail["items"], asin)
     if detail.get("asin") != asin or detail.get("marketplace") != market:
         raise ValueError("Detail identity mismatch")
     lookup = exact_item(payload(calls["lookup_exact"])["items"], asin)
@@ -254,7 +327,9 @@ def build_snapshot(bundle, config, run_id, run_date, baseline=None):
         row = exact_item(peer_items, peer["asin"])
         if row.get("parent") in seen_parents or row.get("parent") != peer["parent_asin"]:
             raise ValueError("Peer parent duplicated or changed")
-        if row.get("fulfillment") != "FBA" or row.get("nodeIdPath") != detail.get("nodeIdPath"):
+        # asin_detail no longer returns a node path, so the target's own list row supplies it.
+        matched = same_category(row, lookup) if current else row.get("nodeIdPath") == detail.get("nodeIdPath")
+        if row.get("fulfillment") != "FBA" or not matched:
             raise ValueError("Peer no longer matches category/fulfillment")
         seen_parents.add(row["parent"])
         peers.append({**product_record(row), "role": peer["role"], "selection_reason": peer["reason"]})
