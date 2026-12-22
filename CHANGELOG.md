@@ -22,6 +22,8 @@ The format is intentionally simple and optimized for release notes and repositor
 
 ### Fixed
 
+- 重装不再清掉监控数据。以前 `install.sh` 会清空整个技能目录，按旧示例把工作区放在里面的，任务配置、快照、记忆、日志和报告会一起没掉。现在只整个换掉 `agents/`、`assets/`、`references/`、`scripts/`，不是技能自带的文件都留着，并说明留了什么、建议搬到哪。v1.1.1 及更早的安装脚本仍会清空，用它们重装前先把数据搬出来。
+- 所有示例里的工作区都改到技能目录外面（`$HOME/competitor-monitor`）；`init_monitor_workspace.py` 发现工作区在技能目录里会提醒一句，不拦。
 - 当天一页关键词都没取到时，`run_monitor.py` 会报 `KeyError: 'window'`，当天日报出不来。现在照常出，关键词总数写「未知」，状态记为 `partial_data` 并提醒，日常轻量模式也一样。那天该出的周报、月报先不写，同一日期补跑成功后再写。
 - 失败的页留在 `traffic_page*` 名下时仍会停下，但报错会写明是哪一页、怎么改名；数据源还没分析这个 ASIN 时，词数写「未知」，不再写 0。
 - 关键词没取全的那天，价格变化也会提醒了，以前会漏掉。

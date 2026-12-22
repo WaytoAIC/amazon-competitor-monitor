@@ -25,6 +25,9 @@ Options:
   --ref      Branch or tag to install. Default: main
   --repo     GitHub repo in OWNER/REPO form. Default: WaytoAIC/amazon-competitor-monitor
   -h, --help Show this help
+
+Reinstalling replaces agents/, assets/, references/ and scripts/ as a whole. Any other file that did not
+come with the skill, such as monitoring data and reports, is kept.
 EOF
 }
 
@@ -127,18 +130,31 @@ if [ -z "$SOURCE_DIR" ]; then
   exit 1
 fi
 
-mkdir -p "$DEST_ROOT"
+mkdir -p "$INSTALL_DIR"
 
-if command -v rsync >/dev/null 2>&1; then
-  mkdir -p "$INSTALL_DIR"
-  rsync -a --delete --exclude '.git' --exclude '.DS_Store' "$SOURCE_DIR/" "$INSTALL_DIR/"
-else
-  rm -rf "$INSTALL_DIR"
-  mkdir -p "$INSTALL_DIR"
-  cp -R "$SOURCE_DIR"/. "$INSTALL_DIR"/
-  rm -rf "$INSTALL_DIR/.git"
-  rm -f "$INSTALL_DIR/.DS_Store"
-fi
+# Never empty this folder: our examples used to put the monitoring workspace here, so it may hold the user's
+# data. Only these four folders are surely ours as a whole. docs/ is shared with the user's reports, so
+# everywhere else we replace just the files this package brings and leave the rest alone.
+for name in agents assets references scripts; do
+  rm -rf "${INSTALL_DIR:?}/${name:?}"
+done
+(cd "$SOURCE_DIR" && find . ! -type d ! -path './.git/*' ! -name .DS_Store) | while IFS= read -r file; do
+  mkdir -p "$(dirname "$INSTALL_DIR/$file")"
+  rm -f "${INSTALL_DIR:?}/${file:?}"
+  cp -RP "$SOURCE_DIR/$file" "$INSTALL_DIR/$file"
+done
 
 echo "Installed $SKILL_NAME to: $INSTALL_DIR"
 echo "If your app caches skills, restart it to pick up the latest version."
+
+kept="$( (cd "$INSTALL_DIR" && find . ! -type d ! -path './.git/*' ! -name .DS_Store) | while IFS= read -r file; do
+  [ -e "$SOURCE_DIR/$file" ] || echo "${file#./}"
+done | cut -d/ -f1 | sort | uniq -c)"
+if [ -n "$kept" ]; then
+  echo
+  echo "技能目录里还有不是技能自带的文件，比如你的监控数据，这次都原样留着（前面的数字是文件数）："
+  echo "$kept"
+  echo "建议把它们搬到技能目录外面，比如 \$HOME/competitor-monitor，以后命令和定时任务里的 --workspace 也写那个目录。"
+  echo "The files above did not come with the skill, so they were kept. Better move them out of the skill folder,"
+  echo "for example to \$HOME/competitor-monitor, and use that folder as --workspace from now on."
+fi

@@ -129,6 +129,8 @@ curl -fsSL https://raw.githubusercontent.com/WaytoAIC/amazon-competitor-monitor/
 
 ## 6. 工作区结构
 
+工作区放在技能目录外面，比如 `$HOME/competitor-monitor`：重装或升级会覆盖技能目录，监控数据别放在里面。以前放在技能目录里的，重装前先把下面这五个文件夹搬出来：v1.1.1 及更早的安装脚本会清空技能目录。
+
 建议每个竞品监控项目使用固定结构：
 
 ```text
@@ -170,7 +172,7 @@ workspace/
 推荐运营直接这样说：
 
 ```text
-用 $amazon-competitor-monitor 帮我在当前目录建一个竞品监控任务：
+用 $amazon-competitor-monitor 帮我在 ~/competitor-monitor 建一个竞品监控任务：
 站点 US
 监控类型 asin
 目标 B0BG63CR3K
@@ -195,7 +197,7 @@ Codex 应该做的事：
 
 ```bash
 python3 amazon-competitor-monitor/scripts/init_monitor_workspace.py \
-  --workspace "$(pwd)" \
+  --workspace "$HOME/competitor-monitor" \
   --task-id asin-b0bg63cr3k-us \
   --monitor-type asin \
   --target B0BG63CR3K \
@@ -227,7 +229,7 @@ memory/asin-b0bg63cr3k-us/hypotheses.yaml
 
 ```bash
 python3 amazon-competitor-monitor/scripts/init_monitor_workspace.py \
-  --workspace "$(pwd)" \
+  --workspace "$HOME/competitor-monitor" \
   --task-id asin-b0xxxx-us \
   --monitor-type asin \
   --target B0XXXX \
@@ -240,7 +242,7 @@ python3 amazon-competitor-monitor/scripts/init_monitor_workspace.py \
 
 ```bash
 python3 amazon-competitor-monitor/scripts/init_monitor_workspace.py \
-  --workspace "$(pwd)" \
+  --workspace "$HOME/competitor-monitor" \
   --task-id bird-carrier-top5-us \
   --monitor-type multi-asin \
   --target B0AAAA,B0BBBB,B0CCCC,B0DDDD,B0EEEE \
@@ -253,7 +255,7 @@ python3 amazon-competitor-monitor/scripts/init_monitor_workspace.py \
 
 ```bash
 python3 amazon-competitor-monitor/scripts/init_monitor_workspace.py \
-  --workspace "$(pwd)" \
+  --workspace "$HOME/competitor-monitor" \
   --task-id seller-example-us \
   --monitor-type seller \
   --target "SellerName" \
@@ -266,7 +268,7 @@ python3 amazon-competitor-monitor/scripts/init_monitor_workspace.py \
 
 ```bash
 python3 amazon-competitor-monitor/scripts/init_monitor_workspace.py \
-  --workspace "$(pwd)" \
+  --workspace "$HOME/competitor-monitor" \
   --task-id brand-anker-us \
   --monitor-type brand \
   --target Anker \
@@ -508,10 +510,10 @@ v2 默认门槛是 45 天内至少 3 个独立源观测日、跨度至少 7 天�
 
 ```bash
 python3 amazon-competitor-monitor/scripts/update_memory.py \
-  --workspace "$(pwd)" \
+  --workspace "$HOME/competitor-monitor" \
   --task-id asin-b0bg63cr3k-us \
   --date YYYY-MM-DD \
-  --events events.json
+  --events "$HOME/competitor-monitor/events.json"
 ```
 
 events.json 保存带源时间、payload、实体 scope、reference 和判据的事件数组；正反证用 direction 标记，不能改旧声明借用次数。首次升级加 `--migrate-legacy`，保留旧档并重新复核；归档需追加复盘说明。
@@ -845,7 +847,7 @@ Amazon profit model = traffic efficiency x conversion efficiency x supply-chain 
 ### 21.1 建立单 ASIN 任务
 
 ```text
-用 $amazon-competitor-monitor 在当前目录新建一个单 ASIN 监控任务：
+用 $amazon-competitor-monitor 在 ~/competitor-monitor 新建一个单 ASIN 监控任务：
 任务 ID：asin-b0xxxx-us
 站点：US
 目标 ASIN：B0XXXX
@@ -859,7 +861,7 @@ MCP：sellersprite-mcp
 ### 21.2 建立多 ASIN 任务
 
 ```text
-用 $amazon-competitor-monitor 在当前目录新建一个多 ASIN 竞品监控任务：
+用 $amazon-competitor-monitor 在 ~/competitor-monitor 新建一个多 ASIN 竞品监控任务：
 任务 ID：top-competitors-us
 站点：US
 目标 ASIN：B0AAAA、B0BBBB、B0CCCC、B0DDDD、B0EEEE
@@ -906,7 +908,7 @@ MCP：sellersprite-mcp
 如果只想先跑起来，按这 5 步：
 
 1. 安装 Skill。
-2. 在工作区执行 `init_monitor_workspace.py` 新建任务。
+2. 执行 `init_monitor_workspace.py` 新建任务，`--workspace` 写技能目录外面的文件夹，比如 `$HOME/competitor-monitor`。
 3. 让 Codex 用 `$amazon-competitor-monitor` 更新一次日报。
 4. 一周后更新周报。
 5. 每次有重要信号时更新 `memory/{task_id}/`。

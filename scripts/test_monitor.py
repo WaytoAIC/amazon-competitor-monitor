@@ -1,5 +1,10 @@
 import copy
+import io
 import json
+import shutil
+import subprocess
+import sys
+import tarfile
 import tempfile
 import unittest
 from datetime import date
@@ -11,6 +16,8 @@ from monitor_core import build_snapshot, exact_item, keyword_diff, normalize_key
 from update_memory import evaluate, merge_event, migrate, update, validate_event
 from run_monitor import append_once, assess_alerts, record_actions, run
 from generate_report_card import score_row
+
+ROOT = Path(__file__).resolve().parent.parent
 
 
 def event(day="2026-10-01", direction="support"):
@@ -395,6 +402,81 @@ class EvidenceTests(unittest.TestCase):
             self.assertEqual((rerun["periodic"], rerun["periodic_held"]), (["weekly"], []))
             self.assertIn("关键词采集：1 / 1（完整）", (root / "docs/weekly.md").read_text())
             self.assertIn("完整词表变化（对比 2026-11-02）", Path(rerun["standalone_report"]).read_text())
+
+
+class InstallTests(unittest.TestCase):
+    """Run the real install.sh on made-up packages. A stand-in curl copies a local tarball; nothing goes online."""
+
+    def package(self, version, *extra):
+        real = [ROOT / "scripts/init_monitor_workspace.py", *(ROOT / "assets").glob("*.template.*")]
+        return {**{str(path.relative_to(ROOT)): path.read_text() for path in real},
+                **{name: version for name in ("SKILL.md", "install.sh", "docs/usage-sop.zh.md",
+                                              "references/task-schema.md", *extra)}}
+
+    def install(self, tmp, files, rsync):
+        with tarfile.open(tmp / "package.tar.gz", "w:gz") as archive:
+            for name, text in files.items():
+                info = tarfile.TarInfo("amazon-competitor-monitor-main/" + name)
+                info.size = len(text.encode())
+                archive.addfile(info, io.BytesIO(text.encode()))
+        tools = tmp / ("tools-rsync" if rsync else "tools")
+        if not tools.exists():
+            tools.mkdir()
+            for name in ("tar", "gzip", "find", "head", "mktemp", "mkdir", "dirname", "rm", "cp", "cut", "sort",
+                         "uniq") + ("rsync",) * rsync:
+                if shutil.which(name):
+                    (tools / name).symlink_to(shutil.which(name))
+            (tools / "curl").write_text('#!/bin/sh\nwhile [ $# -gt 1 ]; do\n'
+                                        '  if [ "$1" = -o ]; then cp "$PACKAGE" "$2"; fi\n  shift\ndone\n')
+            (tools / "curl").chmod(0o755)
+        done = subprocess.run([shutil.which("bash"), str(ROOT / "install.sh"), "--dest", str(tmp / "skills")],
+                              env={"PATH": str(tools), "HOME": str(tmp), "PACKAGE": str(tmp / "package.tar.gz")},
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        output = done.stdout.decode()
+        self.assertEqual(done.returncode, 0, output)
+        return output
+
+    def test_reinstall_keeps_monitoring_data_and_replaces_the_skill(self):
+        def contents(folder):
+            return {str(path.relative_to(folder)): path.read_text() for path in folder.rglob("*") if path.is_file()}
+        for rsync in (True, False):
+            with self.subTest(rsync=rsync), tempfile.TemporaryDirectory() as tmp:
+                tmp = Path(tmp).resolve()
+                skill = tmp / "skills/amazon-competitor-monitor"
+                old = self.package("old skill", "scripts/gone.py", "references/gone.md")
+                self.assertNotIn("competitor-monitor\"", self.install(tmp, old, rsync))
+                self.assertEqual(contents(skill), old)
+                # The published examples put the workspace right here, and the monitor then writes into it.
+                subprocess.run([sys.executable, "scripts/init_monitor_workspace.py", "--workspace", ".", "--task-id",
+                                "demo", "--monitor-type", "asin", "--target", "TESTASIN01"],
+                               cwd=str(skill), check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                for name in ("snapshots/demo/2026-12-01.daily.json", "docs/demo-2026-12-01-report.md",
+                             "docs/demo-2026-12-01-daily-card.html", "docs/demo-monthly.md", "logs/run.log",
+                             "memory/demo/action-ledger.jsonl", "events.json", "my exports/words.csv", ".env"):
+                    (skill / name).parent.mkdir(exist_ok=True)
+                    (skill / name).write_text("mine")
+                mine = {name: text for name, text in contents(skill).items() if name not in old}
+                self.assertIn("tasks/demo.yaml", mine)
+                new = self.package("new", "references/added.md")
+                output = self.install(tmp, new, rsync)
+                # Nothing of mine lost, nothing of the old skill left.
+                self.assertEqual(sorted(contents(skill)), sorted({**mine, **new}))
+                self.assertEqual(contents(skill), {**mine, **new})
+                for word in ("tasks", "snapshots", "memory", "logs", "docs", "events.json", "$HOME/competitor-monitor"):
+                    self.assertIn(word, output)
+
+    def test_init_reminds_when_the_workspace_is_the_skill_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            skill = Path(tmp).resolve() / "skill"
+            shutil.copytree(ROOT / "assets", skill / "assets")
+            (skill / "scripts").mkdir()
+            shutil.copy(ROOT / "scripts/init_monitor_workspace.py", skill / "scripts")
+            for workspace, reminded in ((skill, True), (skill / "work", True), (skill.parent / "outside", False)):
+                done = subprocess.run([sys.executable, str(skill / "scripts/init_monitor_workspace.py"), "--workspace",
+                                       str(workspace)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                self.assertEqual(done.returncode, 0)  # A reminder, not a refusal.
+                self.assertEqual("$HOME/competitor-monitor" in done.stdout.decode(), reminded)
+                self.assertTrue((workspace / "snapshots").is_dir())
 
 
 if __name__ == "__main__":

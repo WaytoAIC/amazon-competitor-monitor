@@ -152,9 +152,13 @@ curl -fsSL https://raw.githubusercontent.com/WaytoAIC/amazon-competitor-monitor/
 
 ### 初始化工作区示例
 
+工作区放在技能目录外面，示例里是 `$HOME/competitor-monitor`，换成别的文件夹也行：重装或升级会覆盖技能目录，监控数据别放在里面。
+
+以前按旧示例把工作区放在技能目录里的，重装前先把 `tasks/`、`docs/`、`snapshots/`、`memory/`、`logs/` 搬出来：v1.1.1 及更早的安装脚本会清空技能目录。
+
 ```bash
 python3 scripts/init_monitor_workspace.py \
-  --workspace "$(pwd)" \
+  --workspace "$HOME/competitor-monitor" \
   --task-id brand-anker-us \
   --monitor-type brand \
   --target Anker \
@@ -167,10 +171,10 @@ python3 scripts/init_monitor_workspace.py \
 
 ```bash
 python3 scripts/update_memory.py \
-  --workspace "$(pwd)" \
+  --workspace "$HOME/competitor-monitor" \
   --task-id brand-anker-us \
   --date YYYY-MM-DD \
-  --events events.json
+  --events "$HOME/competitor-monitor/events.json"
 ```
 
 Python 3 与 PyYAML 必需。事件必须有稳定源指纹、源观测时间、实体口径及版本化假设；重复抓取不计数。首次迁移旧任务加 `--migrate-legacy`，保留原始记录并重新审查历史确认。参见 [证据工作流](references/evidence-workflow.md) 与 [记忆契约](references/memory-playbook.md)。
@@ -181,7 +185,7 @@ Requires Python 3 and PyYAML. Evidence needs a stable source fingerprint, observ
 
 ```bash
 python3 scripts/generate_report_card.py \
-  --workspace "$(pwd)" \
+  --workspace "$HOME/competitor-monitor" \
   --task-id brand-anker-us \
   --cadence daily \
   --date 2026-04-21 \
@@ -190,7 +194,7 @@ python3 scripts/generate_report_card.py \
 
 ```bash
 python3 scripts/generate_report_card.py \
-  --workspace "$(pwd)" \
+  --workspace "$HOME/competitor-monitor" \
   --task-id brand-anker-us \
   --cadence weekly \
   --screenshot
@@ -244,9 +248,13 @@ Each task keeps its own daily report, weekly report, snapshot history, and long-
 
 ### One-command workspace bootstrap
 
+Keep the workspace outside the skill folder. The examples use `$HOME/competitor-monitor`; any other folder works too. Reinstalling or upgrading overwrites the skill folder, so monitoring data should not live there.
+
+If your workspace is inside the skill folder, as our older examples had it, move `tasks/`, `docs/`, `snapshots/`, `memory/` and `logs/` out before you reinstall: the installers up to v1.1.1 empty that folder.
+
 ```bash
 python3 scripts/init_monitor_workspace.py \
-  --workspace "$(pwd)" \
+  --workspace "$HOME/competitor-monitor" \
   --task-id brand-anker-us \
   --monitor-type brand \
   --target Anker \

@@ -83,7 +83,8 @@ description: Build and operate long-running Amazon competitor monitoring workflo
 
 优先方式：
 
-- 运行 `python3 {baseDir}/scripts/init_monitor_workspace.py --workspace <path> ...`
+- 运行 `python3 {baseDir}/scripts/init_monitor_workspace.py --workspace "$HOME/competitor-monitor" ...`
+  - 用户已有工作区就用他的；新建的要放在技能目录 `{baseDir}` 外面，因为重装或升级会覆盖技能目录
 - 或复制 `assets/task-config.template.yaml`
 
 ### 2. 读取任务配置与长期记忆

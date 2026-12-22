@@ -2,7 +2,7 @@
 
 ## Workspace Layout
 
-推荐每个监控工作区使用下面的固定目录结构：
+工作区放在技能目录外面，比如 `$HOME/competitor-monitor`：重装或升级会覆盖技能目录。推荐每个监控工作区使用下面的固定目录结构：
 
 ```text
 workspace/

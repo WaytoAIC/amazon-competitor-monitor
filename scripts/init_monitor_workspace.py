@@ -264,6 +264,10 @@ def main():
     else:
         print("No task files created. Use --task-id to scaffold a task config and report docs.")
 
+    if Path(__file__).resolve().parent.parent in (workspace, *workspace.parents):
+        print('提醒：工作区在技能目录里，重装或升级会覆盖技能目录。建议放到外面，比如 --workspace "$HOME/competitor-monitor"。')
+        print("Note: this workspace is inside the skill folder, which reinstalling overwrites. Better keep it outside.")
+
 
 if __name__ == "__main__":
     try:
