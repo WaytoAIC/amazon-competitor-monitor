@@ -35,9 +35,8 @@ def assess_alerts(snapshot, history, config):
     result = {"calibration": "provisional_not_backtested", "baseline_days_observed": len(previous),
               "keyword_alert": False, "should_notify": False, "status": "insufficient_baseline"}
     if not snapshot["traffic"]["complete"]:
-        if snapshot.get("collection_mode") != "light":
-            return {**result, "status": "partial_data", "should_notify": True}
-        result["status"] = "sampled_daily"
+        sampled = snapshot.get("collection_mode") == "light" and snapshot["traffic"]["retrieved_count"] > 0
+        result.update(status="sampled_daily" if sampled else "partial_data", should_notify=not sampled)
     if snapshot["traffic"]["complete"] and len(previous) >= policy.get("minimum_baseline_observations", 3):
         median = statistics.median(x["traffic"]["total"] for x in previous)
         ratio = snapshot["traffic"]["total"] / median - 1 if median else None
@@ -116,7 +115,8 @@ def daily_report(snapshot, snapshot_path):
         lines.append(f"- **{item['label']}**：{item['text']}（{item['kind']}；{item['evidence']}）")
     changes = snapshot["keyword_changes"]
     if changes["comparable"]:
-        lines.append(f"- 完整词表变化：新增 {changes['added']}；移出 {changes['removed']}。移出不代表真实曝光为零。")
+        since = snapshot.get("keyword_baseline_date") or baseline["date"]
+        lines.append(f"- 完整词表变化（对比 {since}）：新增 {changes['added']}；移出 {changes['removed']}。移出不代表真实曝光为零。")
     else:
         lines.append("- 完整词表首次建档或不可比，不能列出历史丢失词；不沿用 100 词整数线判断经营恢复。")
     lines.extend(["", "#### 固定关键词", "", "| 词 | 自然排名 | 估计曝光份额 | 可见性 |",
@@ -138,10 +138,11 @@ def daily_report(snapshot, snapshot_path):
     for action in snapshot["actions"]:
         lines.append(f"| {action['action']} / {action['status']} | {action['owner']} | "
                      f"{action['metric']}；{action['acceptance']} | {action['review_on']} |")
+    compared = f"可比基线 {snapshot['alerts']['baseline_days_observed']} 天" if traffic["window"] else "没取到关键词，当天没和历史比"
     lines.extend(["", "#### 证据边界", "",
                   "- 流量成本、真实转化率、供应链效率、资金实力均为未知；四维雷达不填默认中间分。",
                   f"- 本次新评论事件 {len(snapshot['reviews']['new_since_baseline'])} 条；旧评论复读不增加证据。",
-                  f"- 告警：{snapshot['alerts']['status']}；可比基线 {snapshot['alerts']['baseline_days_observed']} 天；"
+                  f"- 告警：{snapshot['alerts']['status']}；{compared}；"
                   f"重要变化通知标志：{'是' if snapshot['alerts']['should_notify'] else '否'}。阈值是待回测规则，不是已验证预测。",
                   f"- 数据质量：{'；'.join(snapshot['quality']['warnings']) or '通过'}。",
                   f"- 独立快照：`{snapshot_path}`。"])
@@ -161,10 +162,12 @@ def periodic_report(workspace, config, snapshot, cadence):
     state = read_json(workspace / config["memory"]["hypotheses_doc"])
     relative = snapshot["peer_trend"].get("relative_change_pp")
     relative_label = "暂无可比基线" if relative is None else f"{relative} 个百分点"
+    traffic = snapshot["traffic"]
+    total = "未知" if traffic["total"] is None else traffic["total"]
     lines = [f"### {start} 至 {today} / {cadence}", "",
              f"v2 有效观测覆盖 {len(dates)} / {(today - start).days + 1} 个自然日。缺失日期不补造。",
              "", "#### 主线变化", "", snapshot["headline"],
-             f"关键词完整采集：{snapshot['traffic']['retrieved_count']} / {snapshot['traffic']['total']}；"
+             f"关键词采集：{traffic['retrieved_count']} / {total}（{'完整' if traffic['complete'] else '不完整'}）；"
              f"相对直接对照变化：{relative_label}。",
              "", "#### 假设复盘", "", "| 假设 | 状态 | 支持日 / 反证日 |",
              "| --- | --- | --- | --- |"]
@@ -206,6 +209,18 @@ def run(args):
         snapshot["keyword_changes"] = keyword_diff(snapshot["traffic"], last_complete["traffic"])
         snapshot["keyword_baseline_date"] = last_complete["date"]
     snapshot["alerts"] = assess_alerts(snapshot, history, config)
+    today = date.fromisoformat(args.date)
+    due = []
+    if "weekly" in config.get("cadences", []) and today.weekday() == config.get("reporting", {}).get("weekly_weekday", 0):
+        due.append("weekly")
+    if today.day == config.get("reporting", {}).get("monthly_day", 1):
+        due.append("monthly")
+    held = []
+    if due and not snapshot["traffic"]["window"]:
+        # Each period report is written once, so one without any keyword page waits for a rerun of the same date.
+        due, held = [], due
+        names = "、".join({"weekly": "周报", "monthly": "月报"}[x] for x in held)
+        snapshot["quality"]["warnings"].append(f"一页关键词都没取到，{names}先不写，同一日期补跑成功后再写")
     path = directory / f"{args.run_id}.daily.json"
     manifest_path = directory / f"{args.run_id}.manifest.json"
     input_hash = digest({"bundle": bundle, "assessment": assessment, "config": config,
@@ -231,9 +246,7 @@ def run(args):
         append_once(workspace / config["outputs"]["daily_doc"], f"<!-- run:{args.run_id} -->", report_body)
         standalone = workspace / "docs" / f"{args.task_id}-{args.run_id}-report.md"
         write_atomic(standalone, report_body + "\n")
-        periodic = []
-        today = date.fromisoformat(args.date)
-        if "weekly" in config.get("cadences", []) and today.weekday() == config.get("reporting", {}).get("weekly_weekday", 0):
+        if "weekly" in due:
             appended = append_once(workspace / config["outputs"]["weekly_doc"], f"<!-- weekly:{args.date} -->",
                                    periodic_report(workspace, config, snapshot, "weekly"))
             if appended:
@@ -245,18 +258,16 @@ def run(args):
                           "week_window": {"start": start, "end": args.date, "label": f"{start}_to_{args.date}"},
                           "observed_dates": sorted(observed)}
                 write_json(directory / f"{args.date}.weekly.json", weekly)
-            periodic.append("weekly")
-        if today.day == config.get("reporting", {}).get("monthly_day", 1):
+        if "monthly" in due:
             append_once(workspace / config["outputs"]["monthly_doc"], f"<!-- monthly:{args.date[:7]} -->",
                         periodic_report(workspace, config, snapshot, "monthly"))
-            periodic.append("monthly")
         manifest = {"run_id": args.run_id, "input_hash": input_hash, "snapshot": str(path),
                     "daily_doc": str(workspace / config["outputs"]["daily_doc"]),
                     "standalone_report": str(standalone),
                     "keyword_complete": snapshot["traffic"]["complete"],
                     "keyword_count": snapshot["traffic"]["retrieved_count"], "peers": len(snapshot["peers"]),
                     "new_reviews": len(snapshot["reviews"]["new_since_baseline"]),
-                    "memory": snapshot["memory_result"], "periodic": periodic}
+                    "memory": snapshot["memory_result"], "periodic": due, "periodic_held": held}
         write_json(manifest_path, manifest)
         return {"status": "published", **manifest}
 

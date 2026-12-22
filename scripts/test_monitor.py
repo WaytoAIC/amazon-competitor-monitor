@@ -104,6 +104,19 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(result["baseline_days_observed"], 1)
         self.assertEqual(result["status"], "insufficient_baseline")
 
+    def test_incomplete_day_status_and_price_alert(self):
+        def observation(day, price, words, mode):
+            return {"schema_version": 2, "date": day, "collected_at": day, "collection_mode": mode,
+                    "product": {"parent_asin": "P", "price_child": price},
+                    "traffic": {"complete": False, "window": None, "query_month": None, "retrieved_count": words}}
+        yesterday = [observation("2026-12-01", 10, 20, "light")]
+        for words, mode, status, notify in ((20, "light", "sampled_daily", False), (0, "light", "partial_data", True),
+                                            (0, "full", "partial_data", True), (40, "full", "partial_data", True)):
+            result = assess_alerts(observation("2026-12-02", 10, words, mode), yesterday, {})
+            self.assertEqual((result["status"], result["should_notify"], result["price_alert"]), (status, notify, False))
+            result = assess_alerts(observation("2026-12-02", 15, words, mode), yesterday, {})
+            self.assertEqual((result["status"], result["should_notify"], result["price_alert"]), (status, True, True))
+
     def test_legacy_snapshot_missing_date_not_used_as_v2_baseline(self):
         snapshot = {"date": "2026-10-16", "traffic": {"complete": True},
                     "product": {"parent_asin": "P"}}
@@ -236,7 +249,8 @@ class EvidenceTests(unittest.TestCase):
 
     def test_current_unanalyzed_asin_is_unknown_not_zero(self):
         self.assertTrue(normalize_keywords([current_page(0, 0, [])], "TESTASIN01", "US")["complete"])
-        self.assertFalse(normalize_keywords([current_page(0, 0, [], analyzed=False)], "TESTASIN01", "US")["complete"])
+        unknown = normalize_keywords([current_page(0, 0, [], analyzed=False)], "TESTASIN01", "US")
+        self.assertEqual((unknown["complete"], unknown["total"]), (False, None))
 
     def test_current_month_comes_from_response(self):
         result = normalize_keywords([current_page(0, 0, [], month="202611", dataRange="MONTH")], "TESTASIN01", "US")
@@ -254,6 +268,10 @@ class EvidenceTests(unittest.TestCase):
                        lambda x: x.update(error={"code": "QUERY_ANCHOR_REQUIRED"})):
             with self.assertRaises(ValueError):
                 payload(edited(page_one, change))
+        bundle = current_bundle()
+        bundle["calls"]["traffic_page2"] = {**page_one, "result": {"isError": True, "content": []}}
+        with self.assertRaisesRegex(ValueError, "failed_traffic_page2"):  # Says which page and what to do about it.
+            build_snapshot(bundle, {**config(), "marketplace": "US", "targets": {"asin": "TESTASIN01"}}, "r", "2026-12-01")
 
     def test_current_review_date_is_the_calendar_day(self):
         result = review_record({"id": "US1", "date": "2026-09-19T00:00:00.000Z"}, "P", "America/New_York")
@@ -361,6 +379,22 @@ class EvidenceTests(unittest.TestCase):
             data = json.loads(Path(empty["snapshot"]).read_text())
             self.assertEqual(data["alerts"]["status"], "partial_data")
             self.assertIn("| 关键词 | 0 / 未知 |", (root / "docs/daily.md").read_text())
+            # On a reporting day the period report waits, and a rerun of the same date writes it.
+            weekly = (root / "docs/weekly.md").read_bytes()
+            args.date, args.run_id = "2026-11-09", "2026-11-09-empty"
+            empty = run(args)
+            self.assertEqual((empty["periodic"], empty["periodic_held"]), ([], ["weekly"]))
+            self.assertEqual((root / "docs/weekly.md").read_bytes(), weekly)
+            self.assertFalse((root / "snapshots/test/2026-11-09.weekly.json").exists())
+            self.assertIn("周报先不写", (root / "docs/daily.md").read_text())
+            self.assertIn("当天没和历史比", (root / "docs/daily.md").read_text())
+            bundle["calls"]["traffic_page1"] = traffic
+            (root / "raw.json").write_text(json.dumps(bundle))
+            args.run_id = "2026-11-09-rerun"
+            rerun = run(args)
+            self.assertEqual((rerun["periodic"], rerun["periodic_held"]), (["weekly"], []))
+            self.assertIn("关键词采集：1 / 1（完整）", (root / "docs/weekly.md").read_text())
+            self.assertIn("完整词表变化（对比 2026-11-02）", Path(rerun["standalone_report"]).read_text())
 
 
 if __name__ == "__main__":

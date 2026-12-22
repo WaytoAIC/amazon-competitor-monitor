@@ -55,8 +55,9 @@ def timestamp(value):
 
 def payload(call):
     result = call["result"]
+    name = call.get("name", "call")
     if result.get("isError"):
-        raise ValueError("MCP error result")
+        raise ValueError(f"{name}: MCP error result; retry it, or rename a failed page to failed_{name}")
     blocks = [json.loads(x["text"]) for x in result.get("content", []) if x.get("type") == "text"]
     blocks = [x for x in blocks if list(x) != ["billing"]]  # Billing arrives as its own block.
     if len(blocks) != 1:
@@ -65,7 +66,8 @@ def payload(call):
     if not {"code", "data", "error"} & set(body):
         return current_data(call, body)
     if body.get("code") != "OK" or "data" not in body:
-        raise ValueError(f"Source rejected request: {body.get('code') or body.get('error')}")
+        raise ValueError(f"{name}: source rejected request: {body.get('code') or body.get('error')}; "
+                         f"retry it, or rename a failed page to failed_{name}")
     return body["data"]
 
 
@@ -175,6 +177,7 @@ def normalize_keywords(calls, asin, marketplace):
         errors.append("Retrieved keyword count differs from total")
     if not analyzed:
         errors.append("Source has not analyzed this ASIN; an empty set is unknown, not zero")
+        total = total or None
     items = []
     for key, row in unique.items():
         natural = row.get("rankPosition") or {}
@@ -264,7 +267,7 @@ def build_snapshot(bundle, config, run_id, run_date, baseline=None):
     asin, market = config["targets"]["asin"], config["marketplace"]
     if (bundle.get("source"), bundle.get("asin"), bundle.get("marketplace")) != (config["mcp"], asin, market):
         raise ValueError("Raw bundle source/target mismatch")
-    calls = bundle["calls"]
+    calls = {name: {**call, "name": name} for name, call in bundle["calls"].items()}
     for call in calls.values():
         if not call["tool"].startswith("mcp__sellersprite_mcp__"):
             raise ValueError("Mixed MCP sources")

@@ -52,7 +52,7 @@ keyword_asin_list(marketplace="US", asins=[目标], dataRange="LAST_30_DAYS", or
 JSON 顶层含 `schema_version:2, source, marketplace, asin, collection_mode, calls`。
 每个 call 原样保存 `{tool,args,retrieved_at,result}`，result 为 MCP 响应，数据块和 billing 块都留着。
 `run_monitor.py` 直接读新版返回，不用先转换；以前存下的旧格式输入包照常能读。
-必需 call 名称：`detail`、`lookup_exact`、`reviews`；关键词各页 `traffic_page1` 等；已设对照需 `peer_lookup`。失败尝试另命名保留，不混入有效分页。
+必需 call 名称：`detail`、`lookup_exact`、`reviews`；关键词各页 `traffic_page1` 等；已设对照需 `peer_lookup`。失败尝试另命名保留（如 `failed_traffic_page2`），不混入有效分页，否则当天整份停下。
 所有文件保存在任务 snapshots，不进入技能仓库。源数据更新时间缺失要写 null，不以抓取时间代替。
 
 `assessment.json` 包含 `headline`、`findings`（label/text/kind/evidence，可加 card_text）、`events` 数组和 `actions` 数组。事实/推断/提案分别标明，不由模板硬编码竞争策略。事件格式见 memory-playbook。
@@ -77,6 +77,7 @@ python3 scripts/run_monitor.py --workspace <workspace> --task-id <task-id> \
 - 每周一：7 天覆盖、同组对照、完整关键词进出、假设反证、最多 3 个动作和验收。
 - 每月首日：30 天覆盖、预测及结果配对、误报/提前量、实际执行与收益。没有预测登记或结果时为未知，不用日报条数替代价值。
 - 周报/月报的观测日期与生成日期分开，错过的周期可补报告但不得补造观测；正常试跑不伪造一份完整周度结论。
+- 当天一页关键词都没取到：日报照出，状态 `partial_data`；该出的周报、月报先不写（结果里的 `periodic_held`），同一日期换个 `run-id` 补跑成功后再写。
 
 动作必含 `id/status/owner/trigger/action/baseline/metric/acceptance/review_on`；`completed` 必须有 `execution_evidence` 和 `outcome`。成本、订单、广告数据缺失时，先登记依赖，不自动执行任何经营写操作。
 
