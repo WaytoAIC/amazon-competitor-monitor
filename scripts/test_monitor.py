@@ -394,7 +394,7 @@ class EvidenceTests(unittest.TestCase):
             self.assertEqual((root / "docs/weekly.md").read_bytes(), weekly)
             self.assertFalse((root / "snapshots/test/2026-11-09.weekly.json").exists())
             self.assertIn("周报先不写", (root / "docs/daily.md").read_text())
-            self.assertIn("当天没和历史比", (root / "docs/daily.md").read_text())
+            self.assertIn("关键词当天没和历史比", (root / "docs/daily.md").read_text())
             bundle["calls"]["traffic_page1"] = traffic
             (root / "raw.json").write_text(json.dumps(bundle))
             args.run_id = "2026-11-09-rerun"
@@ -474,6 +474,16 @@ class SameDateRerunTests(unittest.TestCase):
                 result, _ = self.publish("full", self.PAGES)
                 self.assertEqual(result["periodic"], ["weekly", "monthly"] if replaced else [])
                 self.assertEqual("3 / 3（完整）" in self.periods[0].read_text(), replaced)
+
+    def test_price_change_is_spelled_out_in_the_alert_line(self):
+        self.publish("day-1", self.PAGES, "2027-02-02")
+        for number, (pages, price, said) in enumerate((
+                (self.PAGES, 15, "价格比 2027-02-02 从 $10.00 变到 $15.00"), ([], 15, "价格比 2027-02-02 从 $10.00 变到 $15.00"),
+                (self.PAGES[:1], 9.9, "价格比 2027-02-02 从 $10.00 变到 $9.90"), ([], 10, None))):
+            _, report = self.publish(f"day-2-{number}", pages, "2027-02-03", price)
+            line = next(x for x in report.splitlines() if x.startswith("- 告警："))
+            self.assertIn(said, line) if said else self.assertNotIn("价格", line)
+            self.assertEqual("关键词当天没和历史比" in line, not pages)  # The price was compared all the same.
 
 
 class InstallTests(unittest.TestCase):

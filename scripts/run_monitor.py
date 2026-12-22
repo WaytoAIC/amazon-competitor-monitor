@@ -51,8 +51,10 @@ def assess_alerts(snapshot, history, config):
                      and x["product"]["parent_asin"] == snapshot["product"]["parent_asin"]]
     if daily_history:
         latest = max(daily_history, key=lambda x: (x["date"], x["collected_at"]))
-        old_price = latest["product"].get("price_child")
-        price_change = abs(snapshot["product"]["price_child"] / old_price - 1) if old_price else 0
+        price, old_price = snapshot["product"]["price_child"], latest["product"].get("price_child")
+        price_change = abs(price / old_price - 1) if old_price else 0
+        if price_change:
+            result["price_change"] = {"since": latest["date"], "from": old_price, "to": price}
         result["price_alert"] = price_change >= policy.get("price_change_ratio", .05)
         result["should_notify"] |= result["price_alert"]
     return result
@@ -167,12 +169,17 @@ def daily_report(snapshot, snapshot_path):
     for action in snapshot["actions"]:
         lines.append(f"| {action['action']} / {action['status']} | {action['owner']} | "
                      f"{action['metric']}；{action['acceptance']} | {action['review_on']} |")
-    compared = f"可比基线 {snapshot['alerts']['baseline_days_observed']} 天" if traffic["window"] else "没取到关键词，当天没和历史比"
+    alerts = snapshot["alerts"]
+    compared = (f"可比基线 {alerts['baseline_days_observed']} 天" if traffic["window"]
+                else "关键词当天没和历史比（一页都没取到）")
+    price = alerts.get("price_change")
+    if price:
+        compared += f"；价格比 {price['since']} 从 ${price['from']:.2f} 变到 ${price['to']:.2f}"
     lines.extend(["", "#### 证据边界", "",
                   "- 流量成本、真实转化率、供应链效率、资金实力均为未知；四维雷达不填默认中间分。",
                   f"- 本次新评论事件 {len(snapshot['reviews']['new_since_baseline'])} 条；旧评论复读不增加证据。",
-                  f"- 告警：{snapshot['alerts']['status']}；{compared}；"
-                  f"重要变化通知标志：{'是' if snapshot['alerts']['should_notify'] else '否'}。阈值是待回测规则，不是已验证预测。",
+                  f"- 告警：{alerts['status']}；{compared}；"
+                  f"重要变化通知标志：{'是' if alerts['should_notify'] else '否'}。阈值是待回测规则，不是已验证预测。",
                   f"- 数据质量：{'；'.join(snapshot['quality']['warnings']) or '通过'}。",
                   f"- 独立快照：`{snapshot_path}`。"])
     return "\n".join(lines)
