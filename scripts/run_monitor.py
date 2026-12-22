@@ -58,13 +58,42 @@ def assess_alerts(snapshot, history, config):
     return result
 
 
+def with_report(text, marker, body, complete=False):
+    """The document with this report added, or None when the one already under its marker stays.
+
+    A period report with complete keywords takes the place of an incomplete one. Reports from before the
+    完整/不完整 tag count as incomplete when their two numbers differ, such as "0 / None".
+    """
+    if marker not in text:
+        return text.rstrip() + f"\n\n{marker}\n{body.rstrip()}\n"
+    # A period report ends with one line and its action list under the last heading. What follows is not ours.
+    last = "监控效用" if "monthly" in marker else "策略与结果"
+    old = complete and re.search(re.escape(marker) + r"\n### .*?\n关键词(?:完整)?采集：(\S+) / (\S+?)(?:（(完整|不完整)）)?；"
+                                 r".*?\n#### " + last + r"\n\n[^\n]+(?:\n- [^\n]*)*", text, re.S)
+    if not old or "\n<!-- " in old.group():
+        return None
+    done, total, tag = old.groups()
+    if tag == "完整" or (not tag and done == total):
+        return None
+    return text[:old.start()] + f"{marker}\n{body.rstrip()}" + text[old.end():]
+
+
 def append_once(path, marker, body):
     path = Path(path)
-    text = path.read_text() if path.exists() else ""
-    if marker in text:
+    text = with_report(path.read_text() if path.exists() else "", marker, body)
+    if text is None:
         return False
-    write_atomic(path, text.rstrip() + f"\n\n{marker}\n{body.rstrip()}\n")
+    write_atomic(path, text)
     return True
+
+
+def period_marker(cadence, day):
+    return f"<!-- weekly:{day} -->" if cadence == "weekly" else f"<!-- monthly:{day[:7]} -->"
+
+
+def period_written(workspace, config, cadence, day):
+    document = workspace / (config["outputs"].get(f"{cadence}_doc") or "")
+    return document.is_file() and period_marker(cadence, day) in document.read_text()
 
 
 def record_actions(path, actions, run_date):
@@ -215,12 +244,6 @@ def run(args):
         due.append("weekly")
     if today.day == config.get("reporting", {}).get("monthly_day", 1):
         due.append("monthly")
-    held = []
-    if due and not snapshot["traffic"]["window"]:
-        # Each period report is written once, so one without any keyword page waits for a rerun of the same date.
-        due, held = [], due
-        names = "、".join({"weekly": "周报", "monthly": "月报"}[x] for x in held)
-        snapshot["quality"]["warnings"].append(f"一页关键词都没取到，{names}先不写，同一日期补跑成功后再写")
     path = directory / f"{args.run_id}.daily.json"
     manifest_path = directory / f"{args.run_id}.manifest.json"
     input_hash = digest({"bundle": bundle, "assessment": assessment, "config": config,
@@ -234,6 +257,13 @@ def run(args):
             return {"status": "already_published", **manifest}
         if path.exists() and read_json(path).get("input_hash") != input_hash:
             raise ValueError("Refusing to overwrite an existing snapshot")
+        periodic, held = [], []
+        if not snapshot["traffic"]["window"]:
+            # Without any keyword page a period report waits for a rerun of the same date, unless one is written.
+            due, held = [], [x for x in due if not period_written(workspace, config, x, args.date)]
+        if held:
+            names = "、".join({"weekly": "周报", "monthly": "月报"}[x] for x in held)
+            snapshot["quality"]["warnings"].append(f"一页关键词都没取到，{names}先不写，同一日期补跑成功后再写")
         actions = record_actions(workspace / config["memory"]["action_ledger"],
                                  assessment.get("actions", []), args.date)
         snapshot["actions"] = actions
@@ -246,10 +276,13 @@ def run(args):
         append_once(workspace / config["outputs"]["daily_doc"], f"<!-- run:{args.run_id} -->", report_body)
         standalone = workspace / "docs" / f"{args.task_id}-{args.run_id}-report.md"
         write_atomic(standalone, report_body + "\n")
-        if "weekly" in due:
-            appended = append_once(workspace / config["outputs"]["weekly_doc"], f"<!-- weekly:{args.date} -->",
-                                   periodic_report(workspace, config, snapshot, "weekly"))
-            if appended:
+        for cadence in due:
+            document = workspace / config["outputs"][f"{cadence}_doc"]
+            text = with_report(document.read_text() if document.exists() else "", period_marker(cadence, args.date),
+                               periodic_report(workspace, config, snapshot, cadence), snapshot["traffic"]["complete"])
+            if text is None:
+                continue
+            if cadence == "weekly":
                 start = (today - timedelta(days=6)).isoformat()
                 observed = {x["date"] for x in history if x.get("schema_version") == 2 and start <= x["date"] <= args.date}
                 observed.add(args.date)
@@ -258,16 +291,15 @@ def run(args):
                           "week_window": {"start": start, "end": args.date, "label": f"{start}_to_{args.date}"},
                           "observed_dates": sorted(observed)}
                 write_json(directory / f"{args.date}.weekly.json", weekly)
-        if "monthly" in due:
-            append_once(workspace / config["outputs"]["monthly_doc"], f"<!-- monthly:{args.date[:7]} -->",
-                        periodic_report(workspace, config, snapshot, "monthly"))
+            write_atomic(document, text)
+            periodic.append(cadence)
         manifest = {"run_id": args.run_id, "input_hash": input_hash, "snapshot": str(path),
                     "daily_doc": str(workspace / config["outputs"]["daily_doc"]),
                     "standalone_report": str(standalone),
                     "keyword_complete": snapshot["traffic"]["complete"],
                     "keyword_count": snapshot["traffic"]["retrieved_count"], "peers": len(snapshot["peers"]),
                     "new_reviews": len(snapshot["reviews"]["new_since_baseline"]),
-                    "memory": snapshot["memory_result"], "periodic": due, "periodic_held": held}
+                    "memory": snapshot["memory_result"], "periodic": periodic, "periodic_held": held}
         write_json(manifest_path, manifest)
         return {"status": "published", **manifest}
 

@@ -78,6 +78,7 @@ python3 scripts/run_monitor.py --workspace <workspace> --task-id <task-id> \
 - 每月首日：30 天覆盖、预测及结果配对、误报/提前量、实际执行与收益。没有预测登记或结果时为未知，不用日报条数替代价值。
 - 周报/月报的观测日期与生成日期分开，错过的周期可补报告但不得补造观测；正常试跑不伪造一份完整周度结论。
 - 当天一页关键词都没取到：日报照出，状态 `partial_data`；该出的周报、月报先不写（结果里的 `periodic_held`），同一日期换个 `run-id` 补跑成功后再写。
+- 只取到一部分：周报、月报照写，标「不完整」；同一日期换个 `run-id` 补跑取全后，换成完整的那份，写在它后面的内容不动。已经写好的，不会被取得更少的一次改掉。结果里的 `periodic` 只列这次真写了的。
 
 动作必含 `id/status/owner/trigger/action/baseline/metric/acceptance/review_on`；`completed` 必须有 `execution_evidence` 和 `outcome`。成本、订单、广告数据缺失时，先登记依赖，不自动执行任何经营写操作。
 

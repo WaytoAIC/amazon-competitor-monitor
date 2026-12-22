@@ -404,6 +404,78 @@ class EvidenceTests(unittest.TestCase):
             self.assertIn("完整词表变化（对比 2026-11-02）", Path(rerun["standalone_report"]).read_text())
 
 
+class SameDateRerunTests(unittest.TestCase):
+    """2027-02-01 is a Monday and the first of the month, so a run on that day owes a weekly and a monthly report."""
+
+    PAGES = [current_page(0, 3, [("a", .5, 1, None), ("b", .3, 2, None)]), current_page(2, 3, [("c", .2, 3, None)])]
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        (self.root / "tasks").mkdir()
+        cfg = config()
+        cfg.update(marketplace="US", targets={"asin": "TESTASIN01"}, cadences=["daily", "weekly"], outputs={
+            "snapshot_dir": "snapshots", "daily_doc": "docs/daily.md", "weekly_doc": "docs/weekly.md",
+            "monthly_doc": "docs/monthly.md"})
+        cfg["memory"]["action_ledger"] = "memory/test/actions.jsonl"
+        (self.root / "tasks/test.yaml").write_text(json.dumps(cfg))
+        (self.root / "assessment.json").write_text(json.dumps({"headline": "test"}))
+        self.periods = [self.root / name for name in ("docs/weekly.md", "docs/monthly.md",
+                                                      "snapshots/2027-02-01.weekly.json")]
+
+    def publish(self, run_id, pages, day="2027-02-01", price=10):
+        """Publish one day; returns what the runner said and what the reader sees."""
+        bundle = current_bundle()
+        del bundle["calls"]["traffic_page1"]
+        bundle["calls"].update({f"traffic_page{number}": page for number, page in enumerate(pages, 1)})
+        bundle["calls"]["detail"] = edited(bundle["calls"]["detail"], lambda x: x["items"][0].update(price=price))
+        (self.root / "raw.json").write_text(json.dumps(bundle))
+        result = run(SimpleNamespace(workspace=str(self.root), task_id="test", input=str(self.root / "raw.json"),
+                                     assessment=str(self.root / "assessment.json"), baseline=None, run_id=run_id,
+                                     date=day, migrate_legacy=False))
+        return result, Path(result["standalone_report"]).read_text()
+
+    def test_complete_rerun_replaces_the_incomplete_period_reports(self):
+        first, _ = self.publish("part", self.PAGES[:1])
+        self.assertEqual(first["periodic"], ["weekly", "monthly"])
+        for path in self.periods[:2]:
+            self.assertIn("关键词采集：2 / 3（不完整）", path.read_text())
+            path.write_text("我写在前面的话\n\n" + path.read_text() + "我紧跟着写的话\n")
+        second, _ = self.publish("full", self.PAGES)
+        self.assertEqual((second["periodic"], second["periodic_held"]), (["weekly", "monthly"], []))
+        for path in self.periods[:2]:
+            text = path.read_text()
+            self.assertIn("关键词采集：3 / 3（完整）", text)
+            self.assertNotIn("不完整", text)
+            self.assertEqual(text.count("### "), 1 + text.count("#### "))  # One report, not two.
+            self.assertTrue(text.startswith("我写在前面的话\n") and text.endswith("\n我紧跟着写的话\n"))
+        self.assertTrue(json.loads(self.periods[2].read_text())["traffic"]["complete"])
+
+    def test_worse_rerun_never_touches_a_written_period_report(self):
+        for good in (self.PAGES, self.PAGES[:1]):
+            with self.subTest(pages=len(good)):
+                self.setUp()
+                self.publish("first", good)
+                before = [path.read_bytes() for path in self.periods]
+                for number, pages in enumerate(([], good[:1], good)):
+                    result, report = self.publish(f"again-{number}", pages)
+                    self.assertEqual((result["periodic"], result["periodic_held"]), ([], []))  # Only what it wrote.
+                    self.assertNotIn("先不写", report)
+                    self.assertEqual([path.read_bytes() for path in self.periods], before)
+
+    def test_complete_rerun_replaces_incomplete_reports_in_the_earlier_wording(self):
+        for counts, replaced in (("0 / None", True), ("40 / 100", True), ("97 / 97", False)):
+            with self.subTest(counts=counts):
+                self.setUp()
+                self.publish("part", self.PAGES[:1])
+                for path in self.periods[:2]:
+                    path.write_text(path.read_text().replace("关键词采集：2 / 3（不完整）", f"关键词完整采集：{counts}"))
+                result, _ = self.publish("full", self.PAGES)
+                self.assertEqual(result["periodic"], ["weekly", "monthly"] if replaced else [])
+                self.assertEqual("3 / 3（完整）" in self.periods[0].read_text(), replaced)
+
+
 class InstallTests(unittest.TestCase):
     """Run the real install.sh on made-up packages. A stand-in curl copies a local tarball; nothing goes online."""
 
